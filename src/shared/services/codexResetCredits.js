@@ -1,7 +1,8 @@
 // Ensure proxyFetch is loaded to patch globalThis.fetch
 import "open-sse/index.js";
 
-import { getProviderConnectionById } from "@/lib/localDb";
+import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
 import { consumeCodexRateLimitResetCredit } from "open-sse/services/usage.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
@@ -65,6 +66,16 @@ export async function consumeWithRefresh(connection, redeemRequestId, proxyOptio
       result = await consumeCodexRateLimitResetCredit(refreshed.connection.accessToken, redeemRequestId, proxyOptions);
     } catch (error) {
       console.warn(`[Codex Reset Credits] force refresh failed: ${error.message}`);
+    }
+  }
+  if (result.ok) {
+    try {
+      await updateProviderConnection(connection.id, {
+        testStatus: "active",
+        ...buildClearModelLocksUpdate(connection),
+      });
+    } catch (error) {
+      console.warn(`[Codex Reset Credits] failed to clear local locks: ${error.message}`);
     }
   }
   return result;

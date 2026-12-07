@@ -64,6 +64,12 @@ export const EMPTY_PEEK_DEADLINE_MS = envMs("EMPTY_PEEK_DEADLINE_MS", 45 * 1000)
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1000);
 export const GITHUB_CREDIT_USAGE_CACHE_TTL_MS = envMs("GITHUB_CREDIT_USAGE_CACHE_TTL_MS", 30 * 1000);
 
+// MiniMax Code gateways can delay headers until generation has finished.
+export const MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS = envMs(
+  "MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS",
+  FETCH_CONNECT_TIMEOUT_MS
+);
+
 // Keep-alive socket TTL. Cap it below upstream/edge idle windows (Cloudflare, AWS Global
 // Accelerator / NVIDIA NIM) that drop idle sockets without a TCP RST. keepAliveMaxTimeout is
 // clamped to the same value so an upstream `Keep-Alive` header cannot extend it to 600s.
