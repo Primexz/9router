@@ -1,3 +1,4 @@
+import { isValidMonthlyCostLimit, MONTHLY_COST_LIMIT_ERROR } from "@/shared/utils/monthlyCostLimit.js";
 import { NextResponse } from "next/server";
 import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
@@ -6,7 +7,7 @@ import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 export async function GET(request, { params }) {
   try {
     const { id } = await params;
-    const key = await getApiKeyById(id);
+    const key = await getApiKeyById(id, { includeUsage: true });
     if (!key) {
       return NextResponse.json({ error: "Key not found" }, { status: 404 });
     }
@@ -35,6 +36,13 @@ export async function PUT(request, { params }) {
       const checked = validateKeyAccessInput(access);
       if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
       updateData.access = checked.value;
+    }
+
+    if (body.monthlyCostLimitUsd !== undefined) {
+      if (!isValidMonthlyCostLimit(body.monthlyCostLimitUsd)) {
+        return NextResponse.json({ error: MONTHLY_COST_LIMIT_ERROR }, { status: 400 });
+      }
+      updateData.monthlyCostLimitUsd = body.monthlyCostLimitUsd;
     }
 
     const updated = await updateApiKey(id, updateData);

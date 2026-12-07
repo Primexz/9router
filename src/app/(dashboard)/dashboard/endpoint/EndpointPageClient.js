@@ -18,12 +18,12 @@ import EndpointRow from "./components/EndpointRow";
 import StatusAlert from "./components/StatusAlert";
 import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
+import KeyBudgetModal from "./components/KeyBudgetModal";
 import KeyAccessControls from "./components/KeyAccessControls";
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [newKeyName, setNewKeyName] = useState("");
+  const [keyEditor, setKeyEditor] = useState(null);
   const [createdKey, setCreatedKey] = useState(null);
   const [confirmState, setConfirmState] = useState(null);
 
@@ -615,28 +615,6 @@ export default function APIPageClient({ machineId }) {
     }
   };
 
-  const handleCreateKey = async () => {
-    if (!newKeyName.trim()) return;
-
-    try {
-      const res = await fetch("/api/keys", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newKeyName }),
-      });
-      const data = await res.json();
-
-      if (res.ok) {
-        setCreatedKey(data.key);
-        await fetchData();
-        setNewKeyName("");
-        setShowAddModal(false);
-      }
-    } catch (error) {
-      console.log("Error creating key:", error);
-    }
-  };
-
   const handleDeleteKey = async (id) => {
     setConfirmState({
       title: "Delete API Key",
@@ -982,7 +960,7 @@ export default function APIPageClient({ machineId }) {
             <span className="material-symbols-outlined text-primary">vpn_key</span>
             API Keys
           </h2>
-          <Button icon="add" onClick={() => setShowAddModal(true)}>
+          <Button icon="add" onClick={() => setKeyEditor({})}>
             Create Key
           </Button>
         </div>
@@ -1013,7 +991,7 @@ export default function APIPageClient({ machineId }) {
             </div>
             <p className="text-text-main font-medium mb-1">No API keys yet</p>
             <p className="text-sm text-text-muted mb-4">Create your first API key to get started</p>
-            <Button icon="add" onClick={() => setShowAddModal(true)}>
+            <Button icon="add" onClick={() => setKeyEditor({})}>
               Create Key
             </Button>
           </div>
@@ -1056,6 +1034,17 @@ export default function APIPageClient({ machineId }) {
                   {key.isActive === false && (
                     <p className="text-xs text-orange-500 mt-1">Paused</p>
                   )}
+                  <div className="flex items-center flex-wrap gap-2 mt-1 text-xs text-text-muted">
+                    {key.monthlyUsage && (
+                      <span>
+                        ${Number(key.monthlyUsage.spentUsd.toPrecision(6))} of ${key.monthlyCostLimitUsd} used
+                        {" · "}Resets {key.monthlyUsage.resetsAt.slice(0, 10)} UTC
+                      </span>
+                    )}
+                    <Button size="xs" variant="ghost" onClick={() => setKeyEditor(key)}>
+                      {key.monthlyCostLimitUsd == null ? "Set monthly limit" : "Edit monthly limit"}
+                    </Button>
+                  </div>
                   <KeyAccessControls
                     apiKey={key}
                     onChange={(access) => handleUpdateKeyAccess(key.id, access)}
@@ -1102,39 +1091,21 @@ export default function APIPageClient({ machineId }) {
         )}
       </Card>
 
-      {/* Add Key Modal */}
-      <Modal
-        isOpen={showAddModal}
-        title="Create API Key"
-        onClose={() => {
-          setShowAddModal(false);
-          setNewKeyName("");
-        }}
-      >
-        <div className="flex flex-col gap-4">
-          <Input
-            label="Key Name"
-            value={newKeyName}
-            onChange={(e) => setNewKeyName(e.target.value)}
-            placeholder="Production Key"
-          />
-          <div className="flex gap-2">
-            <Button onClick={handleCreateKey} fullWidth disabled={!newKeyName.trim()}>
-              Create
-            </Button>
-            <Button
-              onClick={() => {
-                setShowAddModal(false);
-                setNewKeyName("");
-              }}
-              variant="ghost"
-              fullWidth
-            >
-              Cancel
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      {keyEditor && (
+        <KeyBudgetModal
+          apiKey={keyEditor}
+          onClose={() => setKeyEditor(null)}
+          onSaved={async (data) => {
+            if (keyEditor.id) {
+              setKeys(prev => prev.map(k => k.id === keyEditor.id ? data.key : k));
+            } else {
+              setCreatedKey(data.key);
+              await fetchData();
+            }
+            setKeyEditor(null);
+          }}
+        />
+      )}
 
       {/* Created Key Modal */}
       <Modal

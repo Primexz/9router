@@ -12,20 +12,46 @@ function rowToKey(row) {
     machineId: row.machineId,
     isActive: row.isActive === 1 || row.isActive === true,
     createdAt: row.createdAt,
+    monthlyCostLimitUsd: row.monthlyCostLimitUsd ?? null,
     access: keyAccessFromColumns(row.accessRestricted, row.accessAllow),
   };
 }
 
-export async function getApiKeys() {
-  const db = await getAdapter();
-  const rows = db.all(`SELECT * FROM apiKeys ORDER BY createdAt ASC`);
-  return rows.map(rowToKey);
+function readMonthlyUsage(db, key, now = new Date()) {
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const start = new Date(Date.UTC(year, month, 1)).toISOString();
+  const resetsAt = new Date(Date.UTC(year, month + 1, 1)).toISOString();
+  const { spentUsd } = db.get(
+    `SELECT COALESCE(SUM(cost), 0) AS spentUsd FROM usageHistory
+     WHERE apiKey = ? AND timestamp >= ? AND timestamp < ?`,
+    [key, start, resetsAt]
+  );
+  return { spentUsd, resetsAt };
 }
 
-export async function getApiKeyById(id) {
+export async function getMonthlyKeyUsage(key) {
+  return readMonthlyUsage(await getAdapter(), key);
+}
+
+function keyWithUsage(db, row, includeUsage) {
+  const key = rowToKey(row);
+  if (includeUsage && key?.monthlyCostLimitUsd != null) {
+    key.monthlyUsage = readMonthlyUsage(db, key.key);
+  }
+  return key;
+}
+
+export async function getApiKeys({ includeUsage = false } = {}) {
+  const db = await getAdapter();
+  const rows = db.all(`SELECT * FROM apiKeys ORDER BY createdAt ASC`);
+  return rows.map((row) => keyWithUsage(db, row, includeUsage));
+}
+
+export async function getApiKeyById(id, { includeUsage = false } = {}) {
   const db = await getAdapter();
   const row = db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]);
-  return rowToKey(row);
+  return keyWithUsage(db, row, includeUsage);
 }
 
 // Used by the /v1 handlers to read the presented key's access settings.
@@ -36,7 +62,7 @@ export async function getApiKeyByKey(key) {
   return rowToKey(row);
 }
 
-export async function createApiKey(name, machineId) {
+export async function createApiKey(name, machineId, monthlyCostLimitUsd = null) {
   if (!machineId) throw new Error("machineId is required");
   const db = await getAdapter();
   const { generateApiKeyWithMachine } = await import("@/shared/utils/apiKey");
@@ -46,14 +72,15 @@ export async function createApiKey(name, machineId) {
     name,
     key: result.key,
     machineId,
+    monthlyCostLimitUsd,
     isActive: true,
     createdAt: new Date().toISOString(),
     access: { restricted: false, allow: [] },
   };
   const cols = keyAccessToColumns(KEY_ACCESS_UNRESTRICTED);
   db.run(
-    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow]
+    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, monthlyCostLimitUsd) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, monthlyCostLimitUsd]
   );
   return apiKey;
 }
@@ -67,10 +94,10 @@ export async function updateApiKey(id, data) {
     const merged = { ...rowToKey(row), ...data };
     const cols = keyAccessToColumns(merged.access);
     db.run(
-      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ? WHERE id = ?`,
-      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, cols.accessRestricted, cols.accessAllow, id]
+      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ?, monthlyCostLimitUsd = ? WHERE id = ?`,
+      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, cols.accessRestricted, cols.accessAllow, merged.monthlyCostLimitUsd, id]
     );
-    result = rowToKey(db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]));
+    result = keyWithUsage(db, db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]), true);
   });
   return result;
 }

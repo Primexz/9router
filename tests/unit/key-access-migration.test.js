@@ -55,6 +55,7 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     expect(cols).toEqual(expect.arrayContaining(["accessRestricted", "accessAllow"]));
 
     const keys = await db.getApiKeys();
+    expect(keys.map(k => k.monthlyCostLimitUsd)).toEqual([null, null]);
     expect(keys.map((k) => [k.id, k.name, k.isActive, k.access])).toEqual([
       ["k1", "Default Key", true, { restricted: false, allow: [] }],
       ["k2", "paused", false, { restricted: false, allow: [] }],
@@ -100,5 +101,67 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     await expect(db.importDb(bad)).rejects.toThrow(/access/);
     // The failed import rolled back: the previous rows are still there.
     expect((await db.getApiKeys()).length).toBe(2);
+  });
+});
+
+describe("monthly API Cost quotas", () => {
+  it("counts recorded, deduplicated cost per key and UTC month, including spend before a cap was set", async () => {
+    const { db } = await boot();
+    const { enforceKeyAccess, getKeyAccessContext } = await import("@/sse/services/keyAccess.js");
+    const { key, id } = await db.createApiKey("Test", "machine");
+    const request = new Request("http://localhost/v1/chat/completions?key=" + key);
+    const gate = async () => enforceKeyAccess(await getKeyAccessContext(request), "openai/quota-test");
+    await db.updatePricing({ openai: { "quota-test": { input: 1, output: 1 } } });
+    const usage = (timestamp, apiKey = key) => db.saveRequestUsage({
+      timestamp, apiKey, provider: "openai", model: "quota-test", tokens: { prompt_tokens: 500000 },
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-31T23:59:59.999Z"));
+      await usage("2026-11-30T23:59:59.999Z");
+      await usage("2026-12-01T00:00:00.000Z");
+      await usage("2026-12-01T00:00:00.000Z"); // duplicate completion
+      await usage("2026-12-01T00:00:00.000Z", "different-key");
+      const capped = await db.updateApiKey(id, { monthlyCostLimitUsd: 0.75 });
+      expect(capped.monthlyUsage).toEqual({ spentUsd: 0.5, resetsAt: "2027-01-01T00:00:00.000Z" });
+      expect(await gate()).toBeNull();
+      await usage("2026-12-31T23:59:59.999Z"); // admitted request finishes over budget
+      expect((await gate()).status).toBe(429);
+      await db.updateApiKey(id, { monthlyCostLimitUsd: 2 });
+      expect(await gate()).toBeNull();
+      await db.updateApiKey(id, { monthlyCostLimitUsd: 1 });
+      expect((await gate()).status).toBe(429);
+      vi.setSystemTime(new Date("2027-01-01T00:00:00.000Z"));
+      expect(await gate()).toBeNull();
+      await usage("2027-01-01T00:00:00.000Z");
+      expect((await db.getApiKeyById(id, { includeUsage: true })).monthlyUsage.spentUsd).toBe(0.5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("validates create/update, preserves omitted limits, and clears a cap with null", async () => {
+    const { db } = await boot();
+    const keys = await import("@/app/api/keys/route.js");
+    const single = await import("@/app/api/keys/[id]/route.js");
+    const payload = (body) => ({ json: async () => body });
+    const create = (fields) => keys.POST(payload({ name: "test", ...fields }));
+    const unlimited = await (await create({})).json();
+    expect(unlimited.monthlyCostLimitUsd).toBeNull();
+    const created = await (await create({ monthlyCostLimitUsd: 0 })).json();
+    const params = { params: Promise.resolve({ id: created.id }) };
+    const update = (fields) => single.PUT(payload(fields), params);
+    for (const invalid of [-1, "1", false, {}, Infinity]) {
+      expect((await create({ monthlyCostLimitUsd: invalid })).status).toBe(400);
+      expect((await update({ monthlyCostLimitUsd: invalid })).status).toBe(400);
+    }
+    expect((await (await update({ isActive: false })).json()).key.monthlyCostLimitUsd).toBe(0);
+    const backup = await db.exportDb();
+    await db.importDb(backup);
+    expect((await db.getApiKeyById(created.id)).monthlyCostLimitUsd).toBe(0);
+    const cleared = await (await update({ monthlyCostLimitUsd: null })).json();
+    expect(cleared.key.monthlyCostLimitUsd).toBeNull();
+    expect(cleared.key.monthlyUsage).toBeUndefined();
   });
 });

@@ -32,6 +32,17 @@ export async function POST(request) {
   } catch {}
 
   const response = await handleChat(request);
+  if (!response.ok) {
+    const body = await response.clone().json().catch(() => null);
+    if (!body?.error?.message) return response;
+    const headers = new Headers({ "Access-Control-Allow-Origin": "*" });
+    const retryAfter = response.headers.get("Retry-After");
+    if (retryAfter) headers.set("Retry-After", retryAfter);
+    return Response.json({ error: body.error.message }, {
+      status: response.status,
+      headers,
+    });
+  }
   return transformToOllama(response, modelName);
 }
 

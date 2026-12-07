@@ -12,6 +12,7 @@ const fx = vi.hoisted(() => ({
 const mocks = vi.hoisted(() => ({
   getProviderCredentials: vi.fn(),
   handleChatCore: vi.fn(),
+  getMonthlyKeyUsage: vi.fn(),
 }));
 
 vi.mock("@/lib/localDb", () => ({
@@ -26,7 +27,7 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => fx.combos }));
-vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async (k) => fx.keys[k] || null }));
+vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async (k) => fx.keys[k] || null, getMonthlyKeyUsage: mocks.getMonthlyKeyUsage }));
 vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: vi.fn() }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: mocks.getProviderCredentials,
@@ -88,6 +89,7 @@ beforeEach(() => {
       },
     },
   };
+  mocks.getMonthlyKeyUsage.mockResolvedValue({ spentUsd: 1, resetsAt: "2027-01-01T00:00:00.000Z" });
   mocks.getProviderCredentials.mockResolvedValue(null);
   // model-a always fails upstream (500), so a combo of [model-a, model-b] only
   // succeeds by failing over to model-b.
@@ -104,11 +106,36 @@ const chat = (model, k) => handleChat(post("/v1/chat/completions", { model, stre
 describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handleChat)", () => {
   beforeEach(() => mocks.getProviderCredentials.mockResolvedValue({ connectionId: "conn", connectionName: "mock" }));
 
+  it.each([true, false])("blocks exhausted keys for stream=%s with authentication optional", async (stream) => {
+    fx.keys["sk-open"].monthlyCostLimitUsd = 1;
+    const r = await handleChat(post("/v1/chat/completions", { model: "openai/model-b", stream }, "sk-open"));
+    expect(r.status).toBe(429);
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  });
+  it("preserves the error and reset time through the Ollama alias", async () => {
+    fx.keys["sk-open"].monthlyCostLimitUsd = 1;
+    const ollama = await import("../../src/app/api/v1/api/chat/route.js");
+    const r = await ollama.POST(post("/v1/api/chat", { model: "Main" }, "sk-open"));
+    expect(r.status).toBe(429);
+    expect((await r.json()).error).toContain("2027-01-01T00:00:00.000Z");
+    expect(r.headers.get("Retry-After")).toBeTruthy();
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  });
   it("unrestricted key reaches the provider for the combo and models", async () => {
     for (const m of ["Main", "openai/model-b"]) {
       expect((await chat(m, "sk-open")).status).toBe(200);
     }
     expect((await chat("openai/model-a", "sk-open")).status).toBe(500); // provider error, not a 403
+  });
+  it("preserves provider account limits for unlimited keys and keys below budget", async () => {
+    mocks.getProviderCredentials.mockResolvedValue({
+      allRateLimited: true, retryAfter: "2027-01-01T00:00:00.000Z", retryAfterHuman: "in an hour",
+    });
+    expect((await chat("openai/model-b", "sk-open")).status).toBe(503);
+    expect(mocks.getMonthlyKeyUsage).not.toHaveBeenCalled();
+    fx.keys["sk-open"].monthlyCostLimitUsd = 2;
+    expect((await chat("openai/model-b", "sk-open")).status).toBe(503);
+    expect(mocks.handleChatCore).not.toHaveBeenCalled();
   });
   it("restricted-to-combo key: combo 200, direct member and unlisted model 403 before any credential lookup", async () => {
     expect((await chat("Main", "sk-combo")).status).toBe(200);
@@ -179,6 +206,13 @@ const handlers = [
 ];
 
 describe.each(handlers)("%s handler is wired", (_name, call, allowed, denied) => {
+  it("rejects an exhausted key before provider selection", async () => {
+    fx.keys["sk-media"].monthlyCostLimitUsd = 1;
+    const r = await call(allowed, "sk-media");
+    expect(r.status).toBe(429);
+    expect((await r.json()).error.message).toContain("2027-01-01T00:00:00.000Z");
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  });
   it("denies an unlisted model with 403 before any credential lookup", async () => {
     const r = await call(denied, "sk-media");
     expect(r.status).toBe(403);
@@ -212,6 +246,9 @@ describe("/v1/models routes filter by key", () => {
 
   it("unrestricted sees the full catalog; restricted keys see only their entries", async () => {
     const all = await list("sk-open");
+    fx.keys["sk-open"].monthlyCostLimitUsd = 0;
+    expect(await list("sk-open")).toEqual(all);
+    expect(mocks.getMonthlyKeyUsage).not.toHaveBeenCalled();
     expect(all).toContain("Main");
     const someModel = all.find((id) => id.startsWith("openai/"));
     expect(someModel).toBeTruthy();
