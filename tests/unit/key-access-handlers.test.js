@@ -28,6 +28,7 @@ vi.mock("@/lib/localDb", () => ({
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => fx.combos }));
 vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async (k) => fx.keys[k] || null, getMonthlyKeyUsage: mocks.getMonthlyKeyUsage }));
+vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => ({ run: () => ({ changes: 1 }) }) }));
 vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: vi.fn() }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: mocks.getProviderCredentials,

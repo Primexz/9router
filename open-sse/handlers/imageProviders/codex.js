@@ -336,6 +336,7 @@ function buildSseResponse(providerResponse, log, onSuccess, onUsage) {
 }
 
 export default {
+  reportsUsage: true,
   stream: true,
   // ChatGPT Free accounts have the image_generation tool stripped server-side
   // (upstream returns 400 "Tool choice 'image_generation' must be specified with 'tools' parameter").

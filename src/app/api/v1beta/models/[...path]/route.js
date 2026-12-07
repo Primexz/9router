@@ -1,3 +1,4 @@
+import { unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import { extractClientApiKey } from "@/shared/utils/extractClientApiKey.js";
 import { handleChat } from "@/sse/handlers/chat.js";
 import {
@@ -237,8 +238,10 @@ async function forwardGeminiNativeRequest(request, body, model, action) {
 
   // Per-key access control: this path calls Gemini directly (not via handleChat),
   // so restricted keys are checked here, before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), model, "gemini", modelId);
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, model, "gemini", modelId);
   if (keyAccessDenied) return keyAccessDenied;
+  if (keyAccess?.monthlyCostLimitUsd != null) return unmeteredOperation("Gemini-native speech");
   const excludeConnectionIds = new Set();
   const bodyText = JSON.stringify(body);
   let lastError = null;

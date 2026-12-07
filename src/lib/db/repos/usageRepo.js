@@ -285,6 +285,12 @@ export async function saveRequestUsage(entry) {
         ]
       );
 
+      if (entry.apiKey && entry.cost) {
+        db.run("UPDATE keyMonthlySpend SET spentUsd = spentUsd + ? WHERE apiKey = ? AND month = ?", [
+          entry.cost, entry.apiKey, entry.timestamp.slice(0, 7),
+        ]);
+      }
+
       const dateKey = getLocalDateKey(entry.timestamp);
       const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
       const day = row ? parseJson(row.data, {}) : {

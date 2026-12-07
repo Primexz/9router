@@ -139,7 +139,7 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, 
   };
   if (pricingMultiplier !== 1) normalized.pricing_multiplier = pricingMultiplier;
 
-  saveRequestUsage({
+  return saveRequestUsage({
     provider: provider || "unknown",
     model: model || "unknown",
     tokens: normalized,

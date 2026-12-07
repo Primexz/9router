@@ -1,4 +1,5 @@
 // Public API barrel — all DB functions
+import { readMonthlyUsage } from "./repos/apiKeysRepo.js";
 import { getAdapter } from "./driver.js";
 import { stringifyJson, parseJson } from "./helpers/jsonCol.js";
 import { keyAccessFromColumns, keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
@@ -81,7 +82,7 @@ export async function exportDb() {
     providerConnections: db.all(`SELECT * FROM providerConnections`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, provider: r.provider, authType: r.authType, name: r.name, email: r.email, priority: r.priority, isActive: r.isActive === 1, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     providerNodes: db.all(`SELECT * FROM providerNodes`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, type: r.type, name: r.name, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     proxyPools: db.all(`SELECT * FROM proxyPools`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, isActive: r.isActive === 1, testStatus: r.testStatus, createdAt: r.createdAt, updatedAt: r.updatedAt })),
-    apiKeys: db.all(`SELECT * FROM apiKeys`).map((r) => ({ id: r.id, key: r.key, name: r.name, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt, monthlyCostLimitUsd: r.monthlyCostLimitUsd, access: keyAccessFromColumns(r.accessRestricted, r.accessAllow) })),
+    apiKeys: db.all(`SELECT * FROM apiKeys`).map((r) => ({ id: r.id, key: r.key, name: r.name, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt, monthlyCostLimitUsd: r.monthlyCostLimitUsd, monthlyUsage: readMonthlyUsage(db, r.key), access: keyAccessFromColumns(r.accessRestricted, r.accessAllow) })),
     combos: db.all(`SELECT * FROM combos`).map((r) => ({ id: r.id, name: r.name, kind: r.kind, models: parseJson(r.models, []), createdAt: r.createdAt, updatedAt: r.updatedAt })),
     modelAliases: {},
     customModels: [],
@@ -155,6 +156,18 @@ export async function importDb(payload) {
         `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, monthlyCostLimitUsd) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [k.id, k.key, k.name || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(), cols.accessRestricted, cols.accessAllow, limit]
       );
+      if (k.monthlyUsage != null) {
+        const { spentUsd, resetsAt } = k.monthlyUsage;
+        if (!Number.isFinite(spentUsd) || spentUsd < 0 || !/^\d{4}-\d{2}-01T00:00:00\.000Z$/.test(resetsAt)) {
+          throw new Error("Invalid monthly API key usage");
+        }
+        const now = new Date();
+        const local = readMonthlyUsage(db, k.key, now);
+        if (resetsAt === local.resetsAt) {
+          db.run("UPDATE keyMonthlySpend SET spentUsd = MAX(spentUsd, ?) WHERE apiKey = ? AND month = ?",
+            [spentUsd, k.key, now.toISOString().slice(0, 7)]);
+        }
+      }
     }
     for (const c of payload.combos || []) {
       db.run(

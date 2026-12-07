@@ -1,3 +1,4 @@
+import { unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -122,10 +123,12 @@ export async function handleVideoCreate(request, action) {
 
   // Per-key access control: the routed provider/model must be listed. A body
   // we cannot read a model from (multipart) is denied for restricted keys.
+  const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(
-    await getKeyAccessContext(request), bodyInfo.parsed?.model ? String(bodyInfo.parsed.model) : "", provider, model
+    keyAccess, bodyInfo.parsed?.model ? String(bodyInfo.parsed.model) : "", provider, model
   );
   if (keyAccessDenied) return keyAccessDenied;
+  if (keyAccess?.monthlyCostLimitUsd != null) return unmeteredOperation("Video generation");
 
   // Strip the provider prefix (e.g. "xai/grok-imagine-video") before forwarding;
   // otherwise forward the original bytes untouched.

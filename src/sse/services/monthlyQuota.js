@@ -1,0 +1,87 @@
+import { randomUUID } from "node:crypto";
+import { getAdapter } from "@/lib/db/driver.js";
+import { getMonthlyKeyUsage } from "@/lib/db/repos/apiKeysRepo.js";
+import { errorResponse } from "open-sse/utils/error.js";
+
+const LEASE_MS = 60_000;
+
+export function quotaExceeded(resetsAt) {
+  return errorResponse(429, `Monthly API Cost limit reached. The allowance resets at ${resetsAt}.`, {
+    "Retry-After": new Date(resetsAt).toUTCString(),
+  });
+}
+
+export function unmeteredOperation(operation) {
+  return errorResponse(403, `${operation} has no API Cost meter and is unavailable for keys with a monthly limit.`);
+}
+
+export async function runWithKeyQuota(ctx, dispatch, { drainOnCancel = false } = {}) {
+  if (ctx?.monthlyCostLimitUsd == null) return dispatch();
+  const db = await getAdapter();
+  const key = ctx.apiKey;
+  const owner = randomUUID();
+  const now = Date.now();
+  // A single atomic write coordinates admissions across workers. An expired
+  // lease can be reclaimed after a crash, and only its owner can release it.
+  const acquired = db.run(
+    `INSERT INTO keyQuotaLeases(apiKey, owner, expiresAt) VALUES (?, ?, ?)
+     ON CONFLICT(apiKey) DO UPDATE SET owner = excluded.owner, expiresAt = excluded.expiresAt
+     WHERE keyQuotaLeases.expiresAt <= ?`, [key, owner, now + LEASE_MS, now]
+  );
+  if (!acquired.changes) {
+    return errorResponse(429, "Another request is using this key's monthly allowance. Retry after it completes.", { "Retry-After": "1" });
+  }
+  const heartbeat = setInterval(() => {
+    db.run("UPDATE keyQuotaLeases SET expiresAt = ? WHERE apiKey = ? AND owner = ?", [Date.now() + LEASE_MS, key, owner]);
+  }, LEASE_MS / 3);
+  heartbeat.unref?.();
+  function release() {
+    clearInterval(heartbeat);
+    db.run("DELETE FROM keyQuotaLeases WHERE apiKey = ? AND owner = ?", [key, owner]);
+  }
+
+  let streaming = false;
+  try {
+    // A previous request may have settled between the access check and admission.
+    const { spentUsd, resetsAt } = await getMonthlyKeyUsage(key);
+    if (spentUsd >= ctx.monthlyCostLimitUsd) return quotaExceeded(resetsAt);
+    const response = await dispatch();
+    if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return response;
+    const reader = response.body.getReader();
+    let cancelling = false;
+    const body = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { value, done } = await reader.read();
+          if (!done) {
+            controller.enqueue(value);
+            return;
+          }
+          controller.close();
+        } catch (error) {
+          controller.error(error);
+        }
+        // Cancellation owns settlement if it interrupted this read.
+        if (!cancelling) release();
+      },
+      async cancel(reason) {
+        cancelling = true;
+        try {
+          if (drainOnCancel) {
+            // Image jobs report usage at completion, even if the client leaves.
+            while (!(await reader.read()).done) { /* discard remaining events */ }
+          } else {
+            await reader.cancel(reason);
+          }
+        } finally {
+          release();
+        }
+      },
+    });
+    const wrapped = new Response(body, response);
+    streaming = true;
+    return wrapped;
+  } finally {
+    if (!streaming) release();
+  }
+}

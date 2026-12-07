@@ -1,3 +1,4 @@
+import { runWithKeyQuota } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -85,9 +86,13 @@ export async function handleEmbeddings(request) {
   const { provider, model } = modelInfo;
 
   // Per-key access control: checked before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), modelStr, provider, model);
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
+  return runWithKeyQuota(keyAccess, () => dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url }));
+}
 
+async function dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url }) {
   if (modelStr !== `${provider}/${model}`) {
     log.info("ROUTING", `${modelStr} → ${provider}/${model}`);
   } else {
@@ -142,7 +147,7 @@ export async function handleEmbeddings(request) {
     if (result.success) {
       const usage = exactEmbeddingUsage(result.usage);
       if (usage) {
-        saveRequestUsage({
+        await saveRequestUsage({
           provider,
           model,
           connectionId: credentials.connectionId,

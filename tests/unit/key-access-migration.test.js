@@ -142,7 +142,7 @@ describe("monthly API Cost quotas", () => {
   });
 
   it("validates create/update, preserves omitted limits, and clears a cap with null", async () => {
-    const { db } = await boot();
+    const { db, adapter } = await boot();
     const keys = await import("@/app/api/keys/route.js");
     const single = await import("@/app/api/keys/[id]/route.js");
     const payload = (body) => ({ json: async () => body });
@@ -157,11 +157,22 @@ describe("monthly API Cost quotas", () => {
       expect((await update({ monthlyCostLimitUsd: invalid })).status).toBe(400);
     }
     expect((await (await update({ isActive: false })).json()).key.monthlyCostLimitUsd).toBe(0);
+    await db.updatePricing({ openai: { "quota-test": { input: 1, output: 1 } } });
+    const usage = { apiKey: created.key, provider: "openai", model: "quota-test", tokens: { prompt_tokens: 500000 } };
+    await db.saveRequestUsage(usage);
     const backup = await db.exportDb();
-    await db.importDb(backup);
-    expect((await db.getApiKeyById(created.id)).monthlyCostLimitUsd).toBe(0);
     const cleared = await (await update({ monthlyCostLimitUsd: null })).json();
     expect(cleared.key.monthlyCostLimitUsd).toBeNull();
     expect(cleared.key.monthlyUsage).toBeUndefined();
+
+    adapter.close();
+    process.env.DATA_DIR = path.join(tempDir, "restore");
+    const { db: restored } = await boot();
+    await restored.importDb(backup);
+    const readKey = () => restored.getApiKeyById(created.id, { includeUsage: true });
+    expect(await readKey()).toMatchObject({ monthlyCostLimitUsd: 0, monthlyUsage: { spentUsd: 0.5 } });
+    await restored.saveRequestUsage({ ...usage, timestamp: new Date().toISOString() });
+    await restored.importDb(backup);
+    expect((await readKey()).monthlyUsage.spentUsd).toBe(1);
   });
 });

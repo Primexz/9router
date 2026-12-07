@@ -22,6 +22,7 @@
 // does not grant calling a member directly by name — that needs its own entry.
 // The check runs before any credential lookup, so a denied request never
 // touches a provider account.
+import { quotaExceeded } from "./monthlyQuota.js";
 import { extractClientApiKey } from "@/shared/utils/extractClientApiKey.js";
 import { getApiKeyByKey, getMonthlyKeyUsage } from "@/lib/db/repos/apiKeysRepo.js";
 import { getCombos } from "@/lib/db/repos/combosRepo.js";
@@ -101,9 +102,7 @@ async function enforceMonthlyQuota(ctx) {
   if (ctx?.monthlyCostLimitUsd == null) return null;
   const { spentUsd, resetsAt } = await getMonthlyKeyUsage(ctx.apiKey);
   if (spentUsd < ctx.monthlyCostLimitUsd) return null;
-  return errorResponse(429, `Monthly API Cost limit reached. The allowance resets at ${resetsAt}.`, {
-    "Retry-After": new Date(resetsAt).toUTCString(),
-  });
+  return quotaExceeded(resetsAt);
 }
 
 /**

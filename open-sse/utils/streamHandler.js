@@ -117,6 +117,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
   return new ReadableStream({
     async pull(controller) {
       if (!streamController.isConnected()) {
+        await transformStream.finalizeInterrupted?.();
         emitTerminal(controller);
         controller.close();
         return;
@@ -133,6 +134,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
         controller.enqueue(value);
       } catch (error) {
         const wasConnected = streamController.isConnected();
+        await transformStream.finalizeInterrupted?.();
         // Controller already closed = downstream ended; not an upstream error, skip noisy log.
         const msg0 = error?.message || "";
         const isControllerClosed = msg0.includes("already closed") || msg0.includes("Invalid state");
@@ -168,10 +170,9 @@ export function createDisconnectAwareStream(transformStream, streamController, o
       }
     },
 
-    cancel(reason) {
+    async cancel(reason) {
       streamController.handleDisconnect(reason || "cancelled");
-      reader.cancel();
-      writer.abort();
+      await Promise.allSettled([reader.cancel(reason), writer.abort(reason), transformStream.finalizeInterrupted?.()]);
     }
   });
 }
@@ -252,7 +253,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
     .pipeThrough(transformStream);
 
   return createDisconnectAwareStream(
-    { readable: transformedBody, writable: { getWriter: () => ({ abort: () => Promise.resolve() }) } },
+    { readable: transformedBody, finalizeInterrupted: transformStream.finalizeInterrupted, writable: { getWriter: () => ({ abort: () => Promise.resolve() }) } },
     wrappedController,
     onAbortTerminal ? () => onAbortTerminal(abortMessage) : null
   );

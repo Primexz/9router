@@ -1,3 +1,4 @@
+import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -29,7 +30,7 @@ function recordImageRequestUsage({ provider, model, connectionId, apiKey, endpoi
     return;
   }
 
-  saveRequestUsage({
+  return saveRequestUsage({
     provider,
     model,
     connectionId: connectionId || undefined,
@@ -70,9 +71,14 @@ export async function handleImageGeneration(request) {
   if (!body.prompt) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: prompt");
 
   // Per-key access control: requested target, before combo expansion.
-  const keyAccessDenied = await enforceKeyAccess(await getKeyAccessContext(request), modelStr);
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
   if (keyAccessDenied) return keyAccessDenied;
+  return runWithKeyQuota(keyAccess, () => dispatchImage({ keyAccess, body, modelStr, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }), { drainOnCancel: true });
+}
 
+async function dispatchImage({ keyAccess, body, modelStr, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }) {
+  const options = { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, capped: keyAccess?.monthlyCostLimitUsd != null };
   // Combo expansion: model may be a combo name → run fallback/round-robin across models
   const comboModels = await getComboModels(modelStr);
   if (comboModels) {
@@ -83,7 +89,7 @@ export async function handleImageGeneration(request) {
     return handleComboChat({
       body,
       models: comboModels,
-      handleSingleModel: (b, m) => handleSingleModelImage(b, m, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname }),
+      handleSingleModel: (b, m) => handleSingleModelImage(b, m, options),
       log,
       comboName: modelStr,
       comboStrategy,
@@ -91,10 +97,10 @@ export async function handleImageGeneration(request) {
     });
   }
 
-  return handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname });
+  return handleSingleModelImage(body, modelStr, options);
 }
 
-async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint } = {}) {
+async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, capped } = {}) {
   const modelInfo = await getModelInfo(modelStr);
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
@@ -111,6 +117,8 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
     if (result.success) return result.response;
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "Image generation failed");
   }
+
+  if (capped && !getImageAdapter(provider)?.reportsUsage) return unmeteredOperation("Image generation");
 
   // Credentialed providers — fallback loop
   const excludeConnectionIds = new Set();
@@ -160,7 +168,7 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
         });
       },
       onUsage: (usage) => {
-        recordImageRequestUsage({
+        return recordImageRequestUsage({
           provider,
           model,
           connectionId: credentials.connectionId,

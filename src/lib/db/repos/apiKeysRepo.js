@@ -17,17 +17,26 @@ function rowToKey(row) {
   };
 }
 
-function readMonthlyUsage(db, key, now = new Date()) {
+export function readMonthlyUsage(db, key, now = new Date()) {
   const year = now.getUTCFullYear();
   const month = now.getUTCMonth();
   const start = new Date(Date.UTC(year, month, 1)).toISOString();
   const resetsAt = new Date(Date.UTC(year, month + 1, 1)).toISOString();
-  const { spentUsd } = db.get(
-    `SELECT COALESCE(SUM(cost), 0) AS spentUsd FROM usageHistory
-     WHERE apiKey = ? AND timestamp >= ? AND timestamp < ?`,
-    [key, start, resetsAt]
-  );
-  return { spentUsd, resetsAt };
+  const period = start.slice(0, 7);
+  const lookup = "SELECT spentUsd FROM keyMonthlySpend WHERE apiKey = ? AND month = ?";
+  let total = db.get(lookup, [key, period]);
+  if (!total) {
+    // Bootstrap existing databases once per key and month. Later usage inserts
+    // update this row in the same transaction as the deduplicated history.
+    db.run(
+      `INSERT OR IGNORE INTO keyMonthlySpend(apiKey, month, spentUsd)
+       SELECT ?, ?, COALESCE(SUM(cost), 0) FROM usageHistory
+       WHERE apiKey = ? AND timestamp >= ? AND timestamp < ?`,
+      [key, period, key, start, resetsAt]
+    );
+    total = db.get(lookup, [key, period]);
+  }
+  return { spentUsd: total.spentUsd, resetsAt };
 }
 
 export async function getMonthlyKeyUsage(key) {

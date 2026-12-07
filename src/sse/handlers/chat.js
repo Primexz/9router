@@ -1,3 +1,4 @@
+import { runWithKeyQuota } from "@/sse/services/monthlyQuota.js";
 import "open-sse/index.js";
 
 import {
@@ -99,7 +100,10 @@ export async function handleChat(request, clientRawRequest = null) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
   if (keyAccessDenied) return keyAccessDenied;
+  return runWithKeyQuota(keyAccess, () => dispatchChat({ request, body, modelStr, contextMarker, settings, sessionId, keyAccess, clientRawRequest, apiKey }));
+}
 
+async function dispatchChat({ request, body, modelStr, contextMarker, settings, sessionId, keyAccess, clientRawRequest, apiKey }) {
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
