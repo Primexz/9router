@@ -2,7 +2,7 @@ name: Publish Fork Image to GHCR
 
 on:
   push:
-    branches: [master]
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   publish:
     # The upstream repository has its own release publishing workflow.
-    if: github.repository != 'decolua/9router'
+    if: github.repository != 'decolua/9router' && github.ref_type == 'branch' && github.event.deleted != true
     runs-on: [self-hosted, linux]
     timeout-minutes: 90
     permissions:
@@ -38,6 +38,9 @@ jobs:
         run: |
           echo "name=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "version=$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == "refs/heads/master" ]]; then
+            echo "is_master=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -55,9 +58,9 @@ jobs:
         with:
           images: ${{ steps.image.outputs.name }}
           tags: |
-            type=sha,format=long
-            type=ref,event=branch
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
+            type=ref,event=branch,enable=${{ steps.image.outputs.is_master != 'true' }}
+            type=raw,value=latest,enable=${{ steps.image.outputs.is_master == 'true' }}
+            type=sha,format=long,enable=${{ steps.image.outputs.is_master == 'true' }}
 
       - name: Build and publish image
         uses: docker/build-push-action@v6
