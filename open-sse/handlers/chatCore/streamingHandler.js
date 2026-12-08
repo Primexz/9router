@@ -154,7 +154,7 @@ export function buildOnStreamComplete({ provider, model, statisticsModel, connec
     });
 
     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
-    const saved = saveUsageStats({ provider, model: recordedModel, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, pricingMultiplier, fastMode, label: "STREAM USAGE", silent: true });
+    const saved = saveUsageStats({ provider, model: recordedModel, budgetModel: model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, pricingMultiplier, fastMode, label: "STREAM USAGE", silent: true });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency }));
     return saved;
   };

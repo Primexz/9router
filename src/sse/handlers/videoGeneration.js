@@ -1,3 +1,4 @@
+import { hasModelBudget } from "../services/modelBudgets.js";
 import { unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
@@ -128,7 +129,8 @@ export async function handleVideoCreate(request, action) {
     keyAccess, bodyInfo.parsed?.model ? String(bodyInfo.parsed.model) : "", provider, model
   );
   if (keyAccessDenied) return keyAccessDenied;
-  if (keyAccess?.monthlyCostLimitUsd != null) return unmeteredOperation("Video generation");
+  if (!model && keyAccess?.modelBudgets) return unmeteredOperation("Video generation with unspecified model");
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model))) return unmeteredOperation("Video generation");
 
   // Strip the provider prefix (e.g. "xai/grok-imagine-video") before forwarding;
   // otherwise forward the original bytes untouched.

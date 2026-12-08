@@ -1,3 +1,4 @@
+import { hasModelBudget } from "../services/modelBudgets.js";
 import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   extractApiKey, isValidApiKey,
@@ -5,7 +6,7 @@ import {
 } from "../services/auth.js";
 import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
-import { getKeyAccessContext, enforceKeyAccess } from "../services/keyAccess.js";
+import { dispatchWithinModelBudget, filterComboMembers, getKeyAccessContext, enforceKeyAccess, keyAccessDeniedResponse, permitsResolvedModel } from "../services/keyAccess.js";
 import { handleTtsCore } from "open-sse/handlers/ttsCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
@@ -48,14 +49,15 @@ export async function handleTts(request) {
 
   // Per-key access control: requested target, before combo expansion.
   const keyAccess = await getKeyAccessContext(request);
-  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
+  const comboModels = await filterComboMembers(keyAccess, modelStr, await getComboModels(modelStr));
+  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr, comboModels);
   if (keyAccessDenied) return keyAccessDenied;
-  return runWithKeyQuota(keyAccess, () => dispatchTts({ keyAccess, body, modelStr, settings, responseFormat, language, style }));
+  return runWithKeyQuota(keyAccess, () => dispatchWithinModelBudget(keyAccess, modelStr, comboModels,
+    (comboModels) => dispatchTts({ keyAccess, body, modelStr, comboModels, settings, responseFormat, language, style }), { service: "tts" }));
 }
 
-async function dispatchTts({ keyAccess, body, modelStr, settings, responseFormat, language, style }) {
+async function dispatchTts({ keyAccess, body, modelStr, comboModels, settings, responseFormat, language, style }) {
   // Combo expansion: model may be a combo name → run fallback/round-robin across models
-  const comboModels = await getComboModels(modelStr);
   if (comboModels) {
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback";
@@ -80,6 +82,9 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  if (keyAccess?.policy?.block && !await permitsResolvedModel(keyAccess, provider, model)) {
+    return keyAccessDeniedResponse(keyAccess, modelStr);
+  }
   log.info("ROUTING", `Provider: ${provider}, Voice: ${model}`);
 
   // noAuth providers — no credential needed
@@ -89,7 +94,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "TTS failed");
   }
 
-  if (keyAccess?.monthlyCostLimitUsd != null && provider !== "ollama-local") return unmeteredOperation("Speech synthesis");
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model)) && provider !== "ollama-local") return unmeteredOperation("Speech synthesis");
 
   // Credentialed providers — fallback loop (same pattern as embeddings)
   const excludeConnectionIds = new Set();

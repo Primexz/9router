@@ -99,7 +99,7 @@ export async function handleSystemone(request) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
-  return runWithKeyQuota(keyAccess, () => dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url }));
+  return runWithKeyQuota(keyAccess, () => dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url }), { resolvedModel: { provider, model } });
 }
 
 async function dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url }) {

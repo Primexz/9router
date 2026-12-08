@@ -1,3 +1,4 @@
+import { resolveModelBudgets } from "@/sse/services/modelBudgets.js";
 import { isValidMonthlyCostLimit, MONTHLY_COST_LIMIT_ERROR } from "@/shared/utils/monthlyCostLimit.js";
 import { NextResponse } from "next/server";
 import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
@@ -45,6 +46,11 @@ export async function PUT(request, { params }) {
       updateData.monthlyCostLimitUsd = body.monthlyCostLimitUsd;
     }
 
+    if (body.modelBudgets !== undefined) {
+      const { budgets, error } = await resolveModelBudgets(body.modelBudgets);
+      if (error) return NextResponse.json({ error }, { status: 400 });
+      updateData.modelBudgets = budgets;
+    }
     const updated = await updateApiKey(id, updateData);
 
     return NextResponse.json({ key: updated });

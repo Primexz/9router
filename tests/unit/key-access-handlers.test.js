@@ -138,6 +138,24 @@ describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handle
     expect((await chat("openai/model-b", "sk-open")).status).toBe(503);
     expect(mocks.handleChatCore).not.toHaveBeenCalled();
   });
+  it("skips blocked members in nested combos and denies exhausted routes before checking quota", async () => {
+    fx.combos.push({ id: "nested", name: "Outer", models: ["Main", "openai/model-a"] });
+    try {
+      fx.keys["sk-b"].access = { restricted: true, block: ["openai/model-a"] };
+      const response = await chat("Outer", "sk-b");
+      expect(await response.text()).toContain("from-model-b");
+      expect(mocks.handleChatCore.mock.calls.map(([call]) => call.modelInfo.model)).toEqual(["model-b"]);
+      vi.clearAllMocks();
+      fx.keys["sk-b"].monthlyCostLimitUsd = 0;
+      fx.keys["sk-b"].access.block.push("openai/model-b");
+      expect((await chat("Outer", "sk-b")).status).toBe(403);
+      expect(mocks.getMonthlyKeyUsage).not.toHaveBeenCalled();
+      expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+      expect((await chat("openai/model-c", "sk-b")).status).toBe(429);
+    } finally {
+      fx.combos.pop();
+    }
+  });
   it("restricted-to-combo key: combo 200, direct member and unlisted model 403 before any credential lookup", async () => {
     expect((await chat("Main", "sk-combo")).status).toBe(200);
     vi.clearAllMocks();
@@ -212,6 +230,13 @@ describe.each(handlers)("%s handler is wired", (_name, call, allowed, denied) =>
     const r = await call(allowed, "sk-media");
     expect(r.status).toBe(429);
     expect((await r.json()).error.message).toContain("2027-01-01T00:00:00.000Z");
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  });
+  it("blocks a selected target before checking quota or credentials", async () => {
+    fx.keys["sk-media"].access = { restricted: true, block: [allowed] };
+    fx.keys["sk-media"].monthlyCostLimitUsd = 0;
+    expect((await call(allowed, "sk-media")).status).toBe(403);
+    expect(mocks.getMonthlyKeyUsage).not.toHaveBeenCalled();
     expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
   });
   it("denies an unlisted model with 403 before any credential lookup", async () => {

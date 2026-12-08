@@ -1,3 +1,4 @@
+import { getKeyAccessContext, permitsResolvedModel } from "@/sse/services/keyAccess.js";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { listTtsVoices } from "@/lib/ttsVoices.js";
 
@@ -56,15 +57,20 @@ export async function GET(request) {
 
     // Use provider alias for /v1/audio/speech model param (matches skill convention e.g. el/, dg/, edge-tts/)
     const alias = AI_PROVIDERS[provider]?.alias || provider;
-    const data_out = rawVoices.map((v) => ({
-      id: v.id,
-      name: v.name,
-      lang: v.lang || "",
-      gender: v.gender || "",
-      model: `${alias}/${v.id}`,
-    }));
+    const keyAccess = await getKeyAccessContext(request);
+    const voices = [];
+    for (const voice of rawVoices) {
+      if (!await permitsResolvedModel(keyAccess, provider, voice.id)) continue;
+      voices.push({
+        id: voice.id,
+        name: voice.name,
+        lang: voice.lang || "",
+        gender: voice.gender || "",
+        model: `${alias}/${voice.id}`,
+      });
+    }
 
-    return Response.json({ object: "list", data: data_out }, {
+    return Response.json({ object: "list", data: voices }, {
       headers: { "Access-Control-Allow-Origin": "*" },
     });
   } catch (err) {

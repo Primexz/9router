@@ -1,3 +1,5 @@
+import { initializeModelSpend } from "./apiKeysRepo.js";
+import { modelBudgetId } from "@/shared/utils/modelBudgets.js";
 import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
@@ -275,6 +277,13 @@ export async function saveRequestUsage(entry) {
         return;
       }
 
+      if (entry.apiKey && entry.cost && entry.provider && entry.model) {
+        const month = entry.timestamp.slice(0, 7);
+        initializeModelSpend(db, entry.apiKey, month);
+        db.run(`INSERT INTO keyModelSpend(apiKey, month, modelId, spentUsd) VALUES (?, ?, ?, ?)
+          ON CONFLICT(apiKey, month, modelId) DO UPDATE SET spentUsd = spentUsd + excluded.spentUsd`,
+          [entry.apiKey, month, modelBudgetId(entry.provider, entry.budgetModel || entry.model), entry.cost]);
+      }
       db.run(
         `INSERT INTO usageHistory(timestamp, provider, model, connectionId, mode, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [

@@ -52,7 +52,7 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     const { db, adapter } = await boot();
 
     const cols = adapter.all(`PRAGMA table_info(apiKeys)`).map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["accessRestricted", "accessAllow"]));
+    expect(cols).toEqual(expect.arrayContaining(["accessRestricted", "accessAllow", "accessBlock"]));
 
     const keys = await db.getApiKeys();
     expect(keys.map(k => k.monthlyCostLimitUsd)).toEqual([null, null]);
@@ -81,6 +81,26 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     const created = await db.createApiKey("fresh", "machine-1");
     expect(created.access).toEqual({ restricted: false, allow: [] });
     expect((await db.getApiKeyById(created.id)).access).toEqual({ restricted: false, allow: [] });
+  });
+
+  it("creates a key with both limits and preserves each independently across updates and restore", async () => {
+    const { db } = await boot();
+    const keys = await import("@/app/api/keys/route.js");
+    const single = await import("@/app/api/keys/[id]/route.js");
+    const payload = (body) => ({ json: async () => body });
+    const access = { restricted: true, block: ["Main"] };
+    const create = (access) => keys.POST(payload({ name: "limited", monthlyCostLimitUsd: 10, access }));
+    expect((await create({ ...access, allow: [] })).status).toBe(400);
+    const created = await (await create(access)).json();
+    expect(created.access).toEqual(access);
+    const update = (fields) => single.PUT(payload(fields), { params: Promise.resolve({ id: created.id }) });
+    expect((await (await update({ monthlyCostLimitUsd: 5 })).json()).key.access).toEqual(access);
+    const next = { restricted: true, block: ["openai/model-b"] };
+    expect((await (await update({ access: next })).json()).key.monthlyCostLimitUsd).toBe(5);
+    const backup = await db.exportDb();
+    await update({ access: { restricted: false } });
+    await db.importDb(backup);
+    expect(await db.getApiKeyById(created.id)).toMatchObject({ access: next, monthlyCostLimitUsd: 5 });
   });
 
   it("export/import round-trips access; a backup without access restores unrestricted; malformed access is refused", async () => {

@@ -19,7 +19,6 @@ import StatusAlert from "./components/StatusAlert";
 import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
 import KeyBudgetModal from "./components/KeyBudgetModal";
-import KeyAccessControls from "./components/KeyAccessControls";
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -653,25 +652,6 @@ export default function APIPageClient({ machineId }) {
     }
   };
 
-  // Save a key's access (restricted flag + allow list).
-  const handleUpdateKeyAccess = async (id, access) => {
-    try {
-      const res = await fetch(`/api/keys/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ access }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.key) {
-        setKeys(prev => prev.map(k => k.id === id ? { ...k, access: data.key.access } : k));
-      } else {
-        console.log("Error updating key access:", data.error || res.status);
-      }
-    } catch (error) {
-      console.log("Error updating key access:", error);
-    }
-  };
-
   const maskKey = (fullKey) => {
     if (!fullKey || fullKey.length <= 10) return fullKey || "";
     return fullKey.slice(0, 6) + "•".repeat(fullKey.length - 10) + fullKey.slice(-4);
@@ -1041,22 +1021,14 @@ export default function APIPageClient({ machineId }) {
                         {" · "}Resets {key.monthlyUsage.resetsAt.slice(0, 10)} UTC
                       </span>
                     )}
-                    <Button size="xs" variant="ghost" onClick={() => setKeyEditor(key)}>
-                      {key.monthlyCostLimitUsd == null ? "Set monthly limit" : "Edit monthly limit"}
-                    </Button>
+                    {Object.keys(key.modelBudgets || {}).length > 0 && (
+                      <span>Model budgets ({Object.keys(key.modelBudgets).length})</span>
+                    )}
+                    {key.access?.restricted && (
+                      <span>{key.access.block ? `Blocklist (${key.access.block.length})` : `Allowlist (${key.access.allow.length})`}</span>
+                    )}
+                    <Button size="xs" variant="ghost" onClick={() => setKeyEditor(key)}>Edit limits</Button>
                   </div>
-                  <KeyAccessControls
-                    apiKey={key}
-                    onChange={(access) => handleUpdateKeyAccess(key.id, access)}
-                    onRequestRestrict={() => setConfirmState({
-                      title: "Restrict API Key",
-                      message: `Restrict API key "${key.name}"?\n\nIt will only be able to call the combos and models you add. Until you add one, it can call nothing.`,
-                      onConfirm: async () => {
-                        setConfirmState(null);
-                        handleUpdateKeyAccess(key.id, { restricted: true, allow: key.access?.allow || [] });
-                      }
-                    })}
-                  />
                 </div>
                 <div className="flex items-center gap-2 shrink-0 pt-0.5">
                   <Toggle

@@ -207,6 +207,39 @@ describe("capacity-adapter models", () => {
   });
 });
 
+describe("block selected targets", () => {
+  it("uses resolved identities for direct calls, adapters and discovery", async () => {
+    key("limited", { restricted: true, block: ["fast", "other", "cx/gpt-5", "tavily"] });
+    const ctx = await ctxFor("sk-limited");
+    for (const id of ["openai/MODEL-A", "fast", "other", "codex/gpt-5"]) {
+      expect((await engine.enforceKeyAccess(ctx, id)).status).toBe(403);
+    }
+    expect(await engine.enforceKeyAccess(ctx, "openai/model-c")).toBeNull();
+    expect(await engine.filterAdapterModels(ctx, ["bee", "codex/gpt-5", "other"], ["bee"])).toEqual(["bee"]);
+    expect(await engine.filterComboMembers(ctx, "Search", ["tavily", "exa"], { providers: true })).toEqual(["exa"]);
+    const catalog = [{ id: "Main", owned_by: "combo" }, { id: "other", owned_by: "combo" },
+      { id: "fast" }, { id: "bee" }, { id: "tavily/search", kind: "webSearch" }];
+    expect(await engine.filterModelsListForKey(ctx, catalog)).toEqual([catalog[0], catalog[3]]);
+    key("all-main", { restricted: true, block: ["fast", "bee"] });
+    expect(await engine.filterModelsListForKey(await ctxFor("sk-all-main"), [catalog[0]])).toEqual([]);
+  });
+
+  it("empty blocklist permits all targets", async () => {
+    key("all", { restricted: true, block: [] });
+    expect(await ctxFor("sk-all")).toBeNull();
+  });
+
+  it("validates exclusive lists and fails closed on damaged blocklist storage", () => {
+    const checked = helpers.validateKeyAccessInput({ restricted: true, block: [" Main ", "main"] });
+    expect(checked.value).toEqual({ restricted: true, block: ["Main"] });
+    expect(helpers.validateKeyAccessInput({ restricted: true, allow: [], block: [] }).ok).toBe(false);
+    for (const stored of ["bad", "null", "{}", '[2,"Main"]']) {
+      expect(helpers.keyAccessFromColumns(1, null, stored)).toEqual({ restricted: true, allow: [] });
+    }
+    expect(helpers.keyAccessFromColumns(1, null, "[]")).toEqual({ restricted: true, block: [] });
+  });
+});
+
 describe("helpers: storage + validation", () => {
   it("columns -> access fails closed", () => {
     expect(helpers.keyAccessFromColumns(0, '["x"]')).toEqual({ restricted: false, allow: [] });
@@ -216,9 +249,9 @@ describe("helpers: storage + validation", () => {
     expect(helpers.keyAccessFromColumns(1, '[" a ", "A", "", 3, "b"]')).toEqual({ restricted: true, allow: ["a", "b"] });
   });
   it("access -> columns", () => {
-    expect(helpers.keyAccessToColumns(undefined)).toEqual({ accessRestricted: 0, accessAllow: "[]" });
-    expect(helpers.keyAccessToColumns({ restricted: true, allow: ["x", "X"] })).toEqual({ accessRestricted: 1, accessAllow: '["x"]' });
-    expect(helpers.keyAccessToColumns({ restricted: false, allow: ["x"] })).toEqual({ accessRestricted: 0, accessAllow: "[]" });
+    expect(helpers.keyAccessToColumns(undefined)).toEqual({ accessRestricted: 0, accessAllow: "[]", accessBlock: null });
+    expect(helpers.keyAccessToColumns({ restricted: true, allow: ["x", "X"] })).toEqual({ accessRestricted: 1, accessAllow: '["x"]', accessBlock: null });
+    expect(helpers.keyAccessToColumns({ restricted: false, allow: ["x"] })).toEqual({ accessRestricted: 0, accessAllow: "[]", accessBlock: null });
   });
   it("input validation rejects rather than repairs", () => {
     const v = helpers.validateKeyAccessInput;

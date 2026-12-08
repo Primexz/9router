@@ -1,3 +1,4 @@
+import { hasModelBudget } from "../services/modelBudgets.js";
 import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   extractApiKey, isValidApiKey,
@@ -70,10 +71,10 @@ export async function handleStt(request) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
-  if (keyAccess?.monthlyCostLimitUsd != null && CREDENTIALED_PROVIDERS.has(provider) && provider !== "ollama-local") {
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model)) && CREDENTIALED_PROVIDERS.has(provider) && provider !== "ollama-local") {
     return unmeteredOperation("Speech transcription");
   }
-  return runWithKeyQuota(keyAccess, () => dispatchStt({ request, formData, provider, model }));
+  return runWithKeyQuota(keyAccess, () => dispatchStt({ request, formData, provider, model }), { resolvedModel: { provider, model } });
 }
 
 async function dispatchStt({ request, formData, provider, model }) {

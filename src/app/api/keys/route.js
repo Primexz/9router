@@ -1,3 +1,6 @@
+import { resolveModelBudgets } from "@/sse/services/modelBudgets.js";
+import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
+import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
 import { isValidMonthlyCostLimit, MONTHLY_COST_LIMIT_ERROR } from "@/shared/utils/monthlyCostLimit.js";
 import { NextResponse } from "next/server";
 import { getApiKeys, createApiKey } from "@/lib/localDb";
@@ -20,7 +23,9 @@ export async function GET() {
 export async function POST(request) {
   try {
     const body = await request.json();
-    const { name, monthlyCostLimitUsd = null } = body;
+    const { name, monthlyCostLimitUsd = null, access = KEY_ACCESS_UNRESTRICTED } = body;
+    const checked = validateKeyAccessInput(access);
+    if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
     if (!isValidMonthlyCostLimit(monthlyCostLimitUsd)) {
       return NextResponse.json({ error: MONTHLY_COST_LIMIT_ERROR }, { status: 400 });
     }
@@ -29,9 +34,12 @@ export async function POST(request) {
       return NextResponse.json({ error: "Name is required" }, { status: 400 });
     }
 
+    const { budgets, error } = await resolveModelBudgets(body.modelBudgets === undefined ? {} : body.modelBudgets);
+    if (error) return NextResponse.json({ error }, { status: 400 });
+
     // Always get machineId from server
     const machineId = await getConsistentMachineId();
-    const apiKey = await createApiKey(name, machineId, monthlyCostLimitUsd);
+    const apiKey = await createApiKey(name, machineId, monthlyCostLimitUsd, checked.value, budgets);
 
     return NextResponse.json({
       key: apiKey.key,
@@ -39,6 +47,8 @@ export async function POST(request) {
       id: apiKey.id,
       machineId: apiKey.machineId,
       monthlyCostLimitUsd: apiKey.monthlyCostLimitUsd,
+      access: apiKey.access,
+      modelBudgets: apiKey.modelBudgets,
     }, { status: 201 });
   } catch (error) {
     console.log("Error creating key:", error);

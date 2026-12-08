@@ -1,3 +1,4 @@
+import { hasModelBudget } from "@/sse/services/modelBudgets.js";
 import { unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import { extractClientApiKey } from "@/shared/utils/extractClientApiKey.js";
 import { handleChat } from "@/sse/handlers/chat.js";
@@ -241,7 +242,7 @@ async function forwardGeminiNativeRequest(request, body, model, action) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, model, "gemini", modelId);
   if (keyAccessDenied) return keyAccessDenied;
-  if (keyAccess?.monthlyCostLimitUsd != null) return unmeteredOperation("Gemini-native speech");
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, "gemini", modelId))) return unmeteredOperation("Gemini-native speech");
   const excludeConnectionIds = new Set();
   const bodyText = JSON.stringify(body);
   let lastError = null;

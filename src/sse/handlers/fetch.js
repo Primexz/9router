@@ -14,7 +14,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo.js";
-import { getKeyAccessContext, enforceKeyAccessProvider } from "../services/keyAccess.js";
+import { dispatchWithinModelBudget, filterComboMembers, getKeyAccessContext, enforceKeyAccessProvider } from "../services/keyAccess.js";
 import { assertPublicUrlResolved } from "@/shared/utils/ssrfGuard.js";
 
 /**
@@ -90,16 +90,14 @@ export async function handleFetch(request) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, err.message);
   }
 
-  // Combo expansion: providerInput may be a combo name → run fallback/round-robin across providers
+  // Search and fetch route combo members as provider IDs.
   const combos = await getCombos();
-  const comboModels = getComboModelsFromData(providerInput, combos);
-
-  // Per-key access control: the provider IS the model here, so a
-  // restricted key needs the provider id (or the combo) on its list.
   const keyAccess = await getKeyAccessContext(request);
+  const comboModels = await filterComboMembers(keyAccess, providerInput, getComboModelsFromData(providerInput, combos), { providers: true });
   const keyAccessDenied = await enforceKeyAccessProvider(keyAccess, providerInput, comboModels);
   if (keyAccessDenied) return keyAccessDenied;
-  return runWithKeyQuota(keyAccess, () => dispatchFetch({ request, body, providerInput, comboModels, apiKey, settings }));
+  return runWithKeyQuota(keyAccess, () => dispatchWithinModelBudget(keyAccess, providerInput, comboModels,
+    (comboModels) => dispatchFetch({ request, body, providerInput, comboModels, apiKey, settings }), { operation: "fetch" }));
 }
 
 async function dispatchFetch({ request, body, providerInput, comboModels, apiKey, settings }) {

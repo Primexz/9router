@@ -1,3 +1,4 @@
+import { hasModelBudget } from "../services/modelBudgets.js";
 import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
@@ -8,7 +9,7 @@ import {
 } from "../services/auth.js";
 import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
-import { getKeyAccessContext, enforceKeyAccess } from "../services/keyAccess.js";
+import { dispatchWithinModelBudget, filterComboMembers, getKeyAccessContext, enforceKeyAccess, keyAccessDeniedResponse, permitsResolvedModel } from "../services/keyAccess.js";
 import { handleImageGenerationCore } from "open-sse/handlers/imageGenerationCore.js";
 import { getImageAdapter } from "open-sse/handlers/imageProviders/index.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
@@ -72,15 +73,16 @@ export async function handleImageGeneration(request) {
 
   // Per-key access control: requested target, before combo expansion.
   const keyAccess = await getKeyAccessContext(request);
-  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
+  const comboModels = await filterComboMembers(keyAccess, modelStr, await getComboModels(modelStr));
+  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr, comboModels);
   if (keyAccessDenied) return keyAccessDenied;
-  return runWithKeyQuota(keyAccess, () => dispatchImage({ keyAccess, body, modelStr, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }), { drainOnCancel: true });
+  return runWithKeyQuota(keyAccess, () => dispatchWithinModelBudget(keyAccess, modelStr, comboModels,
+    (comboModels) => dispatchImage({ keyAccess, body, modelStr, comboModels, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }), { service: "image" }), { drainOnCancel: true });
 }
 
-async function dispatchImage({ keyAccess, body, modelStr, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }) {
-  const options = { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, capped: keyAccess?.monthlyCostLimitUsd != null };
+async function dispatchImage({ keyAccess, body, modelStr, comboModels, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }) {
+  const options = { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, keyAccess };
   // Combo expansion: model may be a combo name → run fallback/round-robin across models
-  const comboModels = await getComboModels(modelStr);
   if (comboModels) {
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback";
@@ -100,11 +102,14 @@ async function dispatchImage({ keyAccess, body, modelStr, settings, wantsStream,
   return handleSingleModelImage(body, modelStr, options);
 }
 
-async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, capped } = {}) {
+async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, keyAccess } = {}) {
   const modelInfo = await getModelInfo(modelStr);
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  if (keyAccess?.policy?.block && !await permitsResolvedModel(keyAccess, provider, model)) {
+    return keyAccessDeniedResponse(keyAccess, modelStr);
+  }
 
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {
@@ -118,7 +123,7 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "Image generation failed");
   }
 
-  if (capped && !getImageAdapter(provider)?.reportsUsage) return unmeteredOperation("Image generation");
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model)) && !getImageAdapter(provider)?.reportsUsage) return unmeteredOperation("Image generation");
 
   // Credentialed providers — fallback loop
   const excludeConnectionIds = new Set();

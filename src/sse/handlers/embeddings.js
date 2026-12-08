@@ -89,7 +89,7 @@ export async function handleEmbeddings(request) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
-  return runWithKeyQuota(keyAccess, () => dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url }));
+  return runWithKeyQuota(keyAccess, () => dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url }), { resolvedModel: { provider, model } });
 }
 
 async function dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url }) {
