@@ -1,3 +1,5 @@
+import { resolveModelBudgets } from "@/sse/services/modelBudgets.js";
+import { InvalidKeyQuotaError, KEY_QUOTA_FIELDS } from "@/shared/utils/keyQuota.js";
 import { NextResponse } from "next/server";
 import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
@@ -6,7 +8,7 @@ import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 export async function GET(request, { params }) {
   try {
     const { id } = await params;
-    const key = await getApiKeyById(id);
+    const key = await getApiKeyById(id, { includeUsage: true });
     if (!key) {
       return NextResponse.json({ error: "Key not found" }, { status: 404 });
     }
@@ -37,10 +39,20 @@ export async function PUT(request, { params }) {
       updateData.access = checked.value;
     }
 
+    for (const field of KEY_QUOTA_FIELDS) {
+      if (Object.hasOwn(body, field)) updateData[field] = body[field];
+    }
+
+    if (body.modelBudgets !== undefined) {
+      const { budgets, error } = await resolveModelBudgets(body.modelBudgets);
+      if (error) return NextResponse.json({ error }, { status: 400 });
+      updateData.modelBudgets = budgets;
+    }
     const updated = await updateApiKey(id, updateData);
 
     return NextResponse.json({ key: updated });
   } catch (error) {
+    if (error instanceof InvalidKeyQuotaError) return NextResponse.json({ error: error.message }, { status: 400 });
     console.log("Error updating key:", error);
     return NextResponse.json({ error: "Failed to update key" }, { status: 500 });
   }

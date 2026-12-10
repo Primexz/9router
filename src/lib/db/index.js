@@ -1,8 +1,13 @@
 // Public API barrel — all DB functions
+import { getApiKeys, readMonthlyUsage, readMonthlyTokenUsage, readMonthlyModelUsage, readQuotaWindowUsage, initializeModelSpend } from "./repos/apiKeysRepo.js";
 import { getAdapter } from "./driver.js";
 import { stringifyJson, parseJson } from "./helpers/jsonCol.js";
-import { keyAccessFromColumns, keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
+import { keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
+
+import { validateModelBudgets } from "@/shared/utils/modelBudgets.js";
+import { readKeyQuota } from "@/shared/utils/keyQuota.js";
+import { HOUR_MS, isQuotaTimestamp } from "@/shared/utils/quotaWindow.js";
 
 // Settings
 export {
@@ -79,7 +84,15 @@ export async function exportDb() {
     providerConnections: db.all(`SELECT * FROM providerConnections`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, provider: r.provider, authType: r.authType, name: r.name, email: r.email, priority: r.priority, isActive: r.isActive === 1, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     providerNodes: db.all(`SELECT * FROM providerNodes`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, type: r.type, name: r.name, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     proxyPools: db.all(`SELECT * FROM proxyPools`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, isActive: r.isActive === 1, testStatus: r.testStatus, createdAt: r.createdAt, updatedAt: r.updatedAt })),
-    apiKeys: db.all(`SELECT * FROM apiKeys`).map((r) => ({ id: r.id, key: r.key, name: r.name, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt, access: keyAccessFromColumns(r.accessRestricted, r.accessAllow) })),
+    apiKeys: (await getApiKeys()).map(key => ({
+      ...key,
+      monthlyUsage: readMonthlyUsage(db, key.key),
+      monthlyTokenUsage: readMonthlyTokenUsage(db, key.key),
+      modelUsage: readMonthlyModelUsage(db, key.key),
+      ...(key.quotaWindowHours != null && {
+        quotaWindowUsage: readQuotaWindowUsage(db, key.key, key.quotaWindowHours, key.quotaWindowStartedAt),
+      }),
+    })),
     combos: db.all(`SELECT * FROM combos`).map((r) => ({ id: r.id, name: r.name, kind: r.kind, models: parseJson(r.models, []), createdAt: r.createdAt, updatedAt: r.updatedAt })),
     modelAliases: {},
     customModels: [],
@@ -146,11 +159,75 @@ export async function importDb(payload) {
         if (!checked.ok) throw new Error(`apiKeys ${k.id}: ${checked.error}`);
         access = checked.value;
       }
+      const quota = readKeyQuota(k);
+      const anchor = quota.quotaWindowHours == null ? null : k.quotaWindowStartedAt;
+      if (quota.quotaWindowHours != null && (!isQuotaTimestamp(anchor) ||
+          !isQuotaTimestamp(new Date(Date.parse(anchor) + quota.quotaWindowHours * HOUR_MS).toJSON()))) {
+        throw new Error("Invalid custom quota start time");
+      }
+      const budgets = k.modelBudgets === undefined ? {} : k.modelBudgets;
+      const budgetError = validateModelBudgets(budgets);
+      if (budgetError || Object.keys(budgets).some(id => !id.includes("/") || id !== id.toLowerCase())) {
+        throw new Error(budgetError || "Backup model budgets must contain resolved model IDs.");
+      }
       const cols = keyAccessToColumns(access);
       db.run(
-        `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-        [k.id, k.key, k.name || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(), cols.accessRestricted, cols.accessAllow]
+        `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, accessBlock, modelBudgets, monthlyCostLimitUsd, monthlyTokenLimit, providerUsageLimits, quotaWindowHours, quotaWindowStartedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [k.id, k.key, k.name || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(), cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(budgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits), quota.quotaWindowHours, anchor]
       );
+      if (k.modelUsage != null) {
+        const { spend, resetsAt } = k.modelUsage;
+        if (!spend || typeof spend !== "object" || Array.isArray(spend) ||
+          Object.entries(spend).some(([id, usd]) => !id.includes("/") || !Number.isFinite(usd) || usd < 0)) {
+          throw new Error("Invalid monthly model usage");
+        }
+        const now = new Date();
+        if (resetsAt === readMonthlyModelUsage(db, k.key, now).resetsAt) {
+          const month = now.toISOString().slice(0, 7);
+          initializeModelSpend(db, k.key, month);
+          for (const [id, usd] of Object.entries(spend)) {
+            db.run(`INSERT INTO keyModelSpend(apiKey, month, modelId, spentUsd) VALUES (?, ?, ?, ?)
+              ON CONFLICT(apiKey, month, modelId) DO UPDATE SET spentUsd = MAX(spentUsd, excluded.spentUsd)`,
+              [k.key, month, id.toLowerCase(), usd]);
+          }
+        }
+      }
+      if (k.monthlyUsage != null) {
+        const { spentUsd, resetsAt } = k.monthlyUsage;
+        if (!Number.isFinite(spentUsd) || spentUsd < 0 || !/^\d{4}-\d{2}-01T00:00:00\.000Z$/.test(resetsAt)) {
+          throw new Error("Invalid monthly API key usage");
+        }
+        const now = new Date();
+        const local = readMonthlyUsage(db, k.key, now);
+        if (resetsAt === local.resetsAt) {
+          db.run("UPDATE keyMonthlySpend SET spentUsd = MAX(spentUsd, ?) WHERE apiKey = ? AND month = ?",
+            [spentUsd, k.key, now.toISOString().slice(0, 7)]);
+        }
+      }
+      if (k.monthlyTokenUsage != null) {
+        const { usedTokens, resetsAt } = k.monthlyTokenUsage;
+        if (!Number.isSafeInteger(usedTokens) || usedTokens < 0 || !/^\d{4}-\d{2}-01T00:00:00\.000Z$/.test(resetsAt)) {
+          throw new Error("Invalid monthly token usage");
+        }
+        const now = new Date();
+        const local = readMonthlyTokenUsage(db, k.key, now);
+        if (resetsAt === local.resetsAt) {
+          db.run("UPDATE keyMonthlyTokens SET usedTokens = MAX(usedTokens, ?) WHERE apiKey = ? AND month = ?",
+            [usedTokens, k.key, now.toISOString().slice(0, 7)]);
+        }
+      }
+      if (k.quotaWindowUsage != null) {
+        const { spentUsd, usedTokens, startsAt, resetsAt } = k.quotaWindowUsage;
+        if (anchor == null || !isQuotaTimestamp(startsAt) || !isQuotaTimestamp(resetsAt) ||
+            !Number.isFinite(spentUsd) || spentUsd < 0 || !Number.isSafeInteger(usedTokens) || usedTokens < 0) {
+          throw new Error("Invalid custom quota usage");
+        }
+        const local = readQuotaWindowUsage(db, k.key, quota.quotaWindowHours, anchor);
+        if (startsAt === local.startsAt && resetsAt === local.resetsAt) {
+          db.run(`UPDATE keyWindowUsage SET spentUsd = MAX(spentUsd, ?), usedTokens = MAX(usedTokens, ?)
+            WHERE apiKey = ? AND startsAt = ? AND resetsAt = ?`, [spentUsd, usedTokens, k.key, startsAt, resetsAt]);
+        }
+      }
     }
     for (const c of payload.combos || []) {
       db.run(

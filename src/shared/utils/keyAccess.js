@@ -26,55 +26,60 @@ export function normalizeAllowList(list) {
   return out;
 }
 
-/**
- * Build the access object from the two apiKeys columns.
- *
- * Fails CLOSED: the restricted flag has its own INTEGER column, so a corrupt or
- * unparsable allow list can only ever shrink what a restricted key may call
- * (to nothing); it can never turn a restricted key into an unrestricted one.
- */
-export function keyAccessFromColumns(restrictedCol, allowCol) {
-  const restricted = restrictedCol === 1 || restrictedCol === true;
-  if (!restricted) return { restricted: false, allow: [] };
-  let parsed = [];
-  if (typeof allowCol === "string" && allowCol) {
-    try { parsed = JSON.parse(allowCol); } catch { parsed = []; }
+// A restricted row has exactly one list. NULL block identifies legacy allowlists.
+// Unreadable blocklists deny everything, including when a block entry is corrupt.
+export function keyAccessFromColumns(restrictedCol, allowCol, blockCol) {
+  const denyAll = { restricted: true, allow: [] };
+  if (restrictedCol == null || restrictedCol === 0 || restrictedCol === false) {
+    return blockCol == null ? { restricted: false, allow: [] } : denyAll;
   }
-  return { restricted: true, allow: normalizeAllowList(parsed) };
+  if (restrictedCol !== 1 && restrictedCol !== true) return denyAll;
+  try {
+    if (blockCol == null) return { restricted: true, allow: normalizeAllowList(JSON.parse(allowCol)) };
+    if (allowCol != null) return denyAll;
+    const checked = validateKeyAccessInput({ restricted: true, block: JSON.parse(blockCol) });
+    return checked.ok ? checked.value : denyAll;
+  } catch {
+    return denyAll;
+  }
 }
 
-/** Columns to persist for an access object (already validated/normalized). */
-export function keyAccessToColumns(access) {
-  const value = access || KEY_ACCESS_UNRESTRICTED;
+export function keyAccessToColumns(access = KEY_ACCESS_UNRESTRICTED) {
+  if (access.restricted && access.block) {
+    return { accessRestricted: 1, accessAllow: null, accessBlock: JSON.stringify(access.block) };
+  }
   return {
-    accessRestricted: value.restricted ? 1 : 0,
-    accessAllow: JSON.stringify(value.restricted ? normalizeAllowList(value.allow) : []),
+    accessRestricted: access.restricted ? 1 : 0,
+    accessAllow: JSON.stringify(access.restricted ? normalizeAllowList(access.allow) : []),
+    accessBlock: null,
   };
 }
 
-/**
- * Validate client input for an access update ({ restricted, allow }).
- * Rejects rather than repairs: wrong types, too many entries, overlong entries.
- * @returns {{ ok: true, value: {restricted: boolean, allow: string[]} } | { ok: false, error: string }}
- */
 export function validateKeyAccessInput(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
-    return { ok: false, error: "access must be an object { restricted, allow }" };
+    return { ok: false, error: "access must be an object" };
   }
-  const extra = Object.keys(input).filter((k) => k !== "restricted" && k !== "allow");
+  const extra = Object.keys(input).filter((k) => !["restricted", "allow", "block"].includes(k));
   if (extra.length) return { ok: false, error: `access: unexpected field(s) ${extra.join(", ")}` };
   if (typeof input.restricted !== "boolean") {
     return { ok: false, error: "access.restricted must be a boolean" };
   }
-  const allow = input.allow === undefined ? [] : input.allow;
-  if (!Array.isArray(allow) || allow.some((e) => typeof e !== "string")) {
-    return { ok: false, error: "access.allow must be an array of strings" };
+  if ("allow" in input && "block" in input) {
+    return { ok: false, error: "Choose either access.allow or access.block" };
   }
-  if (allow.length > KEY_ACCESS_MAX_ENTRIES) {
-    return { ok: false, error: `access.allow has more than ${KEY_ACCESS_MAX_ENTRIES} entries` };
+  const field = "block" in input ? "block" : "allow";
+  if (field === "block" && !input.restricted) {
+    return { ok: false, error: "access.block requires restricted access" };
   }
-  if (allow.some((e) => e.trim().length > KEY_ACCESS_MAX_ENTRY_LENGTH)) {
-    return { ok: false, error: `access.allow entries must be at most ${KEY_ACCESS_MAX_ENTRY_LENGTH} characters` };
+  const entries = field in input ? input[field] : [];
+  if (!Array.isArray(entries) || entries.some((e) => typeof e !== "string")) {
+    return { ok: false, error: `access.${field} must be an array of strings` };
   }
-  return { ok: true, value: { restricted: input.restricted, allow: normalizeAllowList(allow) } };
+  if (entries.length > KEY_ACCESS_MAX_ENTRIES) {
+    return { ok: false, error: `access.${field} has more than ${KEY_ACCESS_MAX_ENTRIES} entries` };
+  }
+  if (entries.some((e) => e.trim().length > KEY_ACCESS_MAX_ENTRY_LENGTH)) {
+    return { ok: false, error: `access.${field} entries must be at most ${KEY_ACCESS_MAX_ENTRY_LENGTH} characters` };
+  }
+  return { ok: true, value: { restricted: input.restricted, [field]: normalizeAllowList(entries) } };
 }

@@ -16,7 +16,7 @@ const GITHUB_CONFIG = {
  * GitHub Copilot Usage
  * Uses GitHub accessToken (not copilotToken) to call copilot_internal/user API
  */
-export async function getGitHubUsage(accessToken, providerSpecificData, proxyOptions = null) {
+export async function getGitHubUsage(accessToken, providerSpecificData, proxyOptions = null, signal) {
   try {
     if (!accessToken) {
       throw new Error("No GitHub access token available. Please re-authorize the connection.");
@@ -24,6 +24,7 @@ export async function getGitHubUsage(accessToken, providerSpecificData, proxyOpt
 
     // copilot_internal/user API requires GitHub OAuth token, not copilotToken
     const response = await proxyAwareFetch(U("github").url, {
+      signal,
       headers: {
         "Authorization": `token ${accessToken}`,
         "Accept": "application/json",
@@ -76,25 +77,15 @@ export async function getGitHubUsage(accessToken, providerSpecificData, proxyOpt
     } else if (data.monthly_quotas || data.limited_user_quotas) {
       // Free/limited plan format
       const monthlyQuotas = data.monthly_quotas || {};
-      const usedQuotas = data.limited_user_quotas || {};
+      const remainingQuotas = data.limited_user_quotas || {};
       const resetAt = parseResetTime(data.limited_user_reset_date);
 
       return {
         plan: data.copilot_plan || data.access_type_sku,
         resetDate: data.limited_user_reset_date,
         quotas: {
-          chat: {
-            used: usedQuotas.chat || 0,
-            total: monthlyQuotas.chat || 0,
-            unlimited: false,
-            resetAt,
-          },
-          completions: {
-            used: usedQuotas.completions || 0,
-            total: monthlyQuotas.completions || 0,
-            unlimited: false,
-            resetAt,
-          },
+          chat: formatGitHubQuotaSnapshot({ entitlement: monthlyQuotas.chat, remaining: remainingQuotas.chat }, resetAt),
+          completions: formatGitHubQuotaSnapshot({ entitlement: monthlyQuotas.completions, remaining: remainingQuotas.completions }, resetAt),
         },
       };
     }
@@ -129,6 +120,7 @@ function formatGitHubQuotaSnapshot(quota, resetAt) {
     unlimited: quota.unlimited || false,
     ...(remainingPercentage !== undefined ? { remainingPercentage: Math.min(remainingPercentage, 100) } : {}),
     ...(creditsUsed !== undefined ? { creditsUsed } : {}),
+    ...(remaining === undefined && remainingPercentage === undefined && creditsUsed === undefined && { usageKnown: false }),
     resetAt: parseResetTime(quota.quota_reset_at) || resetAt,
   };
 }

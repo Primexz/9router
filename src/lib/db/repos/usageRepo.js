@@ -1,3 +1,5 @@
+import { initializeModelSpend } from "./apiKeysRepo.js";
+import { modelBudgetId } from "@/shared/utils/modelBudgets.js";
 import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
@@ -275,6 +277,13 @@ export async function saveRequestUsage(entry) {
         return;
       }
 
+      if (entry.apiKey && entry.cost && entry.provider && entry.model) {
+        const month = entry.timestamp.slice(0, 7);
+        initializeModelSpend(db, entry.apiKey, month);
+        db.run(`INSERT INTO keyModelSpend(apiKey, month, modelId, spentUsd) VALUES (?, ?, ?, ?)
+          ON CONFLICT(apiKey, month, modelId) DO UPDATE SET spentUsd = spentUsd + excluded.spentUsd`,
+          [entry.apiKey, month, modelBudgetId(entry.provider, entry.budgetModel || entry.model), entry.cost]);
+      }
       db.run(
         `INSERT INTO usageHistory(timestamp, provider, model, connectionId, mode, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -284,6 +293,23 @@ export async function saveRequestUsage(entry) {
           stringifyJson(tokens), stringifyJson({}),
         ]
       );
+
+      if (entry.apiKey && entry.cost) {
+        db.run("UPDATE keyMonthlySpend SET spentUsd = spentUsd + ? WHERE apiKey = ? AND month = ?", [
+          entry.cost, entry.apiKey, entry.timestamp.slice(0, 7),
+        ]);
+      }
+      if (entry.apiKey && (promptTokens || completionTokens)) {
+        db.run("UPDATE keyMonthlyTokens SET usedTokens = usedTokens + ? WHERE apiKey = ? AND month = ?", [
+          Number(promptTokens) + Number(completionTokens), entry.apiKey, entry.timestamp.slice(0, 7),
+        ]);
+      }
+      if (entry.apiKey && (entry.cost || promptTokens || completionTokens)) {
+        db.run(`UPDATE keyWindowUsage SET spentUsd = spentUsd + ?, usedTokens = usedTokens + ?
+          WHERE apiKey = ? AND startsAt <= ? AND resetsAt > ?`, [
+          entry.cost || 0, Number(promptTokens) + Number(completionTokens), entry.apiKey, entry.timestamp, entry.timestamp,
+        ]);
+      }
 
       const dateKey = getLocalDateKey(entry.timestamp);
       const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);

@@ -1,3 +1,5 @@
+import { hasModelBudget } from "../services/modelBudgets.js";
+import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   extractApiKey, isValidApiKey,
   getProviderCredentials, markAccountUnavailable, clearAccountError,
@@ -66,9 +68,17 @@ export async function handleStt(request) {
   if (provider === "codex" && model !== "transcribe") return errorResponse(400, "Use model cx/transcribe for Codex STT");
 
   // Per-key access control: checked before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), modelStr, provider, model);
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
+  if (keyAccess?.monthlyTokenLimit != null) return unmeteredOperation("Speech transcription", keyAccess);
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model)) && CREDENTIALED_PROVIDERS.has(provider) && provider !== "ollama-local") {
+    return unmeteredOperation("Speech transcription");
+  }
+  return runWithKeyQuota(keyAccess, () => dispatchStt({ request, formData, provider, model, keyAccess }), { resolvedModel: { provider, model } });
+}
 
+async function dispatchStt({ request, formData, provider, model, keyAccess }) {
   log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
 
   const modelTransport = await resolveCustomModelTransport(provider, model);
@@ -86,7 +96,8 @@ export async function handleStt(request) {
   let lastStatus = null;
 
   while (true) {
-    let credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    let credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {

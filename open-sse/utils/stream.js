@@ -105,11 +105,20 @@ export function createSSEStream(options = {}) {
   // clients, the thinking accumulation below and usage accounting see the text.
   const liftAliases = mode === STREAM_MODE.PASSTHROUGH && !!PROVIDERS[provider]?.quirks?.reasoningAliasFields;
 
+  let usageSaved;
+  // Responses text/reasoning/tool arguments use string deltas. Chat tool calls
+  // and Claude tool input also carry generated tokens outside content fields.
+  function extraDeltaLength(chunk) {
+    if (typeof chunk.delta === "string") return chunk.delta.length;
+    return (chunk.delta?.partial_json?.length || 0) +
+      (chunk.choices?.[0]?.delta?.tool_calls || []).reduce((n, call) => n + (call.function?.arguments?.length || 0), 0);
+  }
+
   // Usage/logging tail, callable from transform() as well as flush(): a client that
   // closes right after the terminal event cancels the reader, and flush() never runs.
-  const finalizeStream = () => {
+  const finalizeStream = (interrupted = false) => {
     if (completionFlushTimer) { clearTimeout(completionFlushTimer); completionFlushTimer = null; }
-    if (finalized) return;
+    if (finalized) return usageSaved;
     finalized = true;
 
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
@@ -120,6 +129,14 @@ export function createSSEStream(options = {}) {
       if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
     }
 
+    if (interrupted && totalContentLength && hasValidUsage(finalUsage) &&
+        !(finalUsage.output_tokens || finalUsage.completion_tokens)) {
+      // Some providers report input on message_start and output only at EOF.
+      const estimate = estimateUsage(body, totalContentLength);
+      finalUsage = { ...finalUsage, completion_tokens: estimate.completion_tokens,
+        output_tokens: estimate.completion_tokens, estimated: true };
+    }
+
     if (hasValidUsage(finalUsage)) {
       logUsage(isPassthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
     } else {
@@ -127,11 +144,12 @@ export function createSSEStream(options = {}) {
     }
 
     if (onStreamComplete) {
-      onStreamComplete({
+      usageSaved = onStreamComplete({
         content: accumulatedContent,
         thinking: accumulatedThinking
-      }, finalUsage, ttftAt);
+      }, finalUsage, ttftAt, interrupted);
     }
+    return usageSaved;
   };
 
   // Emit the deferred response.completed now — at [DONE], or when the watchdog
@@ -148,7 +166,7 @@ export function createSSEStream(options = {}) {
     finalizeStream();
   };
 
-  return new TransformStream({
+  const transformStream = new TransformStream({
     transform(chunk, controller) {
       if (!ttftAt) ttftAt = Date.now();
       const text = decoder.decode(chunk, { stream: true });
@@ -259,6 +277,7 @@ export function createSSEStream(options = {}) {
                 continue;
               }
 
+              totalContentLength += extraDeltaLength(parsed) + (parsed.delta?.text?.length || 0) + (parsed.delta?.thinking?.length || 0);
               const delta = parsed.choices?.[0]?.delta;
               const content = delta?.content;
               const reasoning = delta?.reasoning_content;
@@ -363,6 +382,8 @@ export function createSSEStream(options = {}) {
           if (keepsOpenAIResponsesFormat) openAIResponsesDoneSent = true;
           continue;
         }
+
+        totalContentLength += extraDeltaLength(parsed);
 
         // Claude format - content
         if (parsed.delta?.text) {
@@ -506,8 +527,7 @@ export function createSSEStream(options = {}) {
             controller.enqueue(sharedEncoder.encode(doneOutput));
           }
 
-          finalizeStream();
-          return;
+          return finalizeStream();
         }
 
         if (buffer.trim()) {
@@ -581,13 +601,15 @@ export function createSSEStream(options = {}) {
           streamDoneSent = true;
         }
 
-        finalizeStream();
+        return finalizeStream();
       } catch (error) {
         console.log("Error in flush:", error);
-        finalizeStream();
+        return finalizeStream();
       }
     }
   });
+  transformStream.finalizeInterrupted = () => finalizeStream(true);
+  return transformStream;
 }
 
 export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null) {

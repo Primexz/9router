@@ -1,27 +1,12 @@
-// Per-API-key access control for the /v1/* inference keys.
-//
-// Two modes per key: UNRESTRICTED (default — exactly today's behaviour) or
-// RESTRICTED, where the key may call ONLY the combos and models in its allow
-// list. No wildcards, no deny mode. Matching is exact and case-insensitive, on
-// RESOLVED identities, so every spelling that routes to the same target is
-// treated the same and no spelling can route somewhere the list does not name:
-//
-//   * a request that routes as a combo (getComboModels — the lookup routing
-//     itself uses) is allowed iff that combo's name is listed;
-//   * a request that routes to a model is allowed iff its resolved
-//     `providerId/model` equals the resolved `providerId/model` of a listed
-//     model entry. So `cx/gpt-5`, `codex/gpt-5` and an alias that points there
-//     are one target; a raw string that merely looks like a listed entry but
-//     routes elsewhere (e.g. `MAIN` when the combo is `Main`, which routes to
-//     `openai/MAIN`) is not;
-//   * search/fetch (provider IS the model) are allowed iff the resolved
-//     provider id is listed, or the request is a listed combo.
-//
-// An allowed combo grants its members when they are reached THROUGH that combo
-// (the check runs once, on the requested target, before combo expansion). It
-// does not grant calling a member directly by name — that needs its own entry.
-// The check runs before any credential lookup, so a denied request never
-// touches a provider account.
+// Model policies match resolved targets. Allowlisting a combo grants its members
+// through that combo. Blocklisting a model excludes it throughout dispatch.
+import { augmentModelsWithCapacityAdapter } from "open-sse/services/capacityAdapter.js";
+import { DEFAULT_SYSTEMONE_ROUTER_MODEL } from "open-sse/services/systemoneRouter.js";
+import { getModelsByProviderId } from "open-sse/config/providerModels.js";
+import { hasCostMeter, hasTokenMeter, modelBudgetExceeded, modelBudgetResponse } from "./modelBudgets.js";
+import { getMonthlyModelUsage } from "@/lib/db/repos/apiKeysRepo.js";
+import { enforceMonthlyQuota, unmeteredOperation } from "./monthlyQuota.js";
+import { extractClientApiKey } from "@/shared/utils/extractClientApiKey.js";
 import { getApiKeyByKey } from "@/lib/db/repos/apiKeysRepo.js";
 import { getCombos } from "@/lib/db/repos/combosRepo.js";
 import { getModelInfo, getComboModels } from "./model.js";
@@ -35,35 +20,14 @@ import { errorResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
 
+export { extractClientApiKey };
+
 const lower = (s) => String(s).toLowerCase();
 const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
 
 /**
- * The client key, read from the same places and in the same order as the
- * middleware (src/dashboardGuard.js) reads the key it authorizes a remote
- * /v1 call with: Bearer, x-api-key, x-goog-api-key, ?key=. Handlers' own
- * extractApiKey() only reads the first two, so using it here would let a
- * restricted key sent as x-goog-api-key look like "no key" (= unrestricted).
- */
-export function extractClientApiKey(request) {
-  const headers = request?.headers;
-  if (!headers?.get) return null;
-  const auth = headers.get("Authorization");
-  if (auth?.startsWith("Bearer ")) return auth.slice(7);
-  const xApiKey = headers.get("x-api-key");
-  if (xApiKey) return xApiKey;
-  const googKey = headers.get("x-goog-api-key");
-  if (googKey) return googKey;
-  try {
-    return new URL(request.url).searchParams.get("key") || null;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Access context for the request's key, or null when the request is
- * unrestricted (no key, unknown key, or a key whose access is unrestricted).
+ * unrestricted (no recognized key, or a key with no access rules or quotas).
  * Keys are only authenticated elsewhere (middleware / requireApiKey); this only
  * decides what an identified key may call.
  */
@@ -71,24 +35,36 @@ export async function getKeyAccessContext(request) {
   const apiKey = extractClientApiKey(request);
   if (!apiKey) return null;
   const record = await getApiKeyByKey(apiKey);
-  if (!record?.access?.restricted) return null;
+  const access = record?.access?.restricted ? record.access : null;
+  // An explicitly empty blocklist permits even operations without a model field.
+  const policy = access?.block?.length === 0 ? null : access;
+  const modelBudgets = Object.keys(record?.modelBudgets || {}).length ? record.modelBudgets : null;
+  if (!policy && !modelBudgets && record?.monthlyCostLimitUsd == null &&
+      record?.monthlyTokenLimit == null && !record?.providerUsageLimits) return null;
   return {
     keyId: record.id,
     keyName: record.name || record.id,
-    allow: record.access.allow || [],
+    policy,
+    modelBudgets,
+    apiKey,
+    monthlyCostLimitUsd: record.monthlyCostLimitUsd,
+    monthlyTokenLimit: record.monthlyTokenLimit,
+    providerUsageLimits: record.providerUsageLimits,
+    quotaWindowHours: record.quotaWindowHours,
+    quotaWindowStartedAt: record.quotaWindowStartedAt,
     _sets: null,
   };
 }
 
-// Resolve the allow list once per request: combo names, resolved model ids,
-// and resolved provider ids (for provider-as-model kinds).
-async function getAllowSets(ctx) {
+// Resolve the policy and combo catalog once per request.
+async function getAccessSets(ctx) {
   if (ctx._sets) return ctx._sets;
-  const comboNames = new Set((await getCombos()).map((c) => lower(c.name)));
+  const catalog = new Map((await getCombos()).map((combo) => [combo.name, combo.models]));
+  const comboNames = new Set(Array.from(catalog.keys(), lower));
   const combos = new Set();
   const models = new Set();
   const providers = new Set();
-  for (const entry of ctx.allow) {
+  for (const entry of ctx.policy.block ?? ctx.policy.allow) {
     const key = lower(entry);
     if (comboNames.has(key)) {
       combos.add(key);
@@ -98,16 +74,62 @@ async function getAllowSets(ctx) {
     if (info?.provider && info.model) models.add(canonicalModel(info.provider, info.model));
     if (!entry.includes("/")) providers.add(lower(resolveProviderId(entry)));
   }
-  ctx._sets = { combos, models, providers };
+  ctx._sets = { combos, models, providers, catalog };
   return ctx._sets;
 }
 
-async function isModelStringAllowed(ctx, requested) {
-  const sets = await getAllowSets(ctx);
-  const info = await getModelInfo(requested);
-  // provider null ⇔ an existing combo with no members (routes nowhere).
-  if (!info?.provider) return sets.combos.has(lower(requested));
-  return sets.models.has(canonicalModel(info.provider, info.model));
+function permits(ctx, listed) {
+  return ctx.policy.block ? !listed : listed;
+}
+
+export async function permitsResolvedModel(ctx, provider, model) {
+  if (!ctx?.policy) return true;
+  if (!provider || !model) return false;
+  const sets = await getAccessSets(ctx);
+  return permits(ctx, sets.models.has(canonicalModel(provider, model)));
+}
+
+async function permitsModel(ctx, name) {
+  const info = await getModelInfo(name);
+  if (!info?.provider) {
+    const sets = await getAccessSets(ctx);
+    return !ctx.policy.block && sets.combos.has(lower(name));
+  }
+  return permitsResolvedModel(ctx, info.provider, info.model);
+}
+
+// A combo target is usable when at least one of its original members is usable.
+export async function permitsTarget(ctx, name, ancestors = []) {
+  if (!ctx?.policy) return true;
+  if (typeof name !== "string" || !name) return false;
+  const sets = await getAccessSets(ctx);
+  if (!sets.catalog.has(name) || name.includes("/")) return permitsModel(ctx, name);
+  if (!ctx.policy.block) return sets.combos.has(lower(name));
+  if (ancestors.includes(name) || sets.combos.has(lower(name))) return false;
+  const path = [...ancestors, name];
+  for (const member of sets.catalog.get(name) || []) {
+    if (await permitsTarget(ctx, member, path)) return true;
+  }
+  return false;
+}
+
+// Keep nested combo boundaries so their own routing strategies still apply.
+// The ancestor path excludes cycles without removing shared sibling branches.
+export async function filterComboMembers(ctx, name, members, { providers = false, ancestors = [] } = {}) {
+  if (!ctx?.policy?.block || !members) return members;
+  const sets = await getAccessSets(ctx);
+  if (sets.combos.has(lower(name)) || ancestors.includes(name)) return [];
+  const path = [...ancestors, name];
+  const eligible = [];
+  for (const member of members) {
+    if (typeof member !== "string" || !member) continue;
+    if (providers) {
+      if (!sets.providers.has(lower(resolveProviderId(member)))) eligible.push(member);
+    } else if (await permitsTarget(ctx, member, path)) {
+      eligible.push(member);
+    }
+  }
+  return eligible;
 }
 
 export function keyAccessDeniedResponse(ctx, requested) {
@@ -115,85 +137,179 @@ export function keyAccessDeniedResponse(ctx, requested) {
   return errorResponse(HTTP_STATUS.FORBIDDEN, keyAccessDeniedMessage(requested));
 }
 
-/**
- * Gate for endpoints whose `model` may be a combo or a model (chat, image, tts).
- * Call with the requested string BEFORE combo expansion.
- * @returns {Promise<Response|null>} a 403 Response, or null when allowed.
- */
-export async function enforceKeyAccess(ctx, requested) {
-  if (!ctx) return null;
+// Callers that expand combos pass their already-filtered members so admission
+// and dispatch use the same candidates.
+export async function enforceKeyAccess(ctx, requested, members) {
+  if (!ctx?.policy) return enforceMonthlyQuota(ctx);
   if (typeof requested !== "string" || !requested) return keyAccessDeniedResponse(ctx, String(requested ?? ""));
-  const sets = await getAllowSets(ctx);
-  const comboModels = await getComboModels(requested);
-  const allowed = comboModels
-    ? sets.combos.has(lower(requested))
-    : await isModelStringAllowed(ctx, requested);
-  return allowed ? null : keyAccessDeniedResponse(ctx, requested);
+  if (members === undefined) members = await filterComboMembers(ctx, requested, await getComboModels(requested));
+  const sets = await getAccessSets(ctx);
+  const allowed = members
+    ? members.length > 0 && permits(ctx, sets.combos.has(lower(requested)))
+    : await permitsModel(ctx, requested);
+  return allowed ? enforceMonthlyQuota(ctx) : keyAccessDeniedResponse(ctx, requested);
 }
 
-/**
- * Gate for endpoints that resolve a single provider/model themselves
- * (embeddings, stt, systemone, video, Gemini-native TTS). A missing model
- * (e.g. a multipart video body we do not parse) is denied for restricted keys:
- * an unverifiable target is not an allowed one.
- */
 export async function enforceKeyAccessResolved(ctx, requested, provider, model) {
-  if (!ctx) return null;
-  const label = requested || (provider ? `${provider}/${model ?? ""}` : "");
-  if (!provider || !model) return keyAccessDeniedResponse(ctx, label);
-  const sets = await getAllowSets(ctx);
-  return sets.models.has(canonicalModel(provider, model)) ? null : keyAccessDeniedResponse(ctx, label);
+  const allowed = await permitsResolvedModel(ctx, provider, model);
+  if (!allowed) return keyAccessDeniedResponse(ctx, requested || `${provider || ""}/${model || ""}`);
+  return await modelBudgetExceeded(ctx, provider, model) || enforceMonthlyQuota(ctx);
 }
 
-/**
- * Gate for search/fetch, where the provider IS the model.
- * @param {string[]|null} comboModels - routing's own combo resolution for `requested`
- */
-export async function enforceKeyAccessProvider(ctx, requested, comboModels) {
-  if (!ctx) return null;
+export async function enforceKeyAccessProvider(ctx, requested, members) {
+  if (!ctx?.policy) return enforceMonthlyQuota(ctx);
   if (typeof requested !== "string" || !requested) return keyAccessDeniedResponse(ctx, String(requested ?? ""));
-  const sets = await getAllowSets(ctx);
-  const allowed = comboModels
-    ? sets.combos.has(lower(requested))
-    : sets.providers.has(lower(resolveProviderId(requested)));
-  return allowed ? null : keyAccessDeniedResponse(ctx, requested);
+  const sets = await getAccessSets(ctx);
+  const allowed = members
+    ? members.length > 0 && permits(ctx, sets.combos.has(lower(requested)))
+    : permits(ctx, sets.providers.has(lower(resolveProviderId(requested))));
+  return allowed ? enforceMonthlyQuota(ctx) : keyAccessDeniedResponse(ctx, requested);
 }
 
-/**
- * Capacity-adapter models are appended by the gateway, not chosen by the
- * client. For a restricted key keep only the adapter models the key may call
- * directly; the original targets (already gated) are always kept. Dropping a
- * model just shortens the fallback list, so combo failover is unaffected.
- */
-export async function filterAdapterModels(ctx, augmented, original) {
-  if (!ctx || !Array.isArray(augmented)) return augmented;
+export async function filterAdapterModels(ctx, augmented, original, ancestors = []) {
+  if ((!ctx?.policy && !ctx?.modelBudgets) || !Array.isArray(augmented)) return augmented;
   const keep = new Set(original || []);
   const out = [];
-  for (const m of augmented) {
-    if (keep.has(m) || await isModelStringAllowed(ctx, m)) out.push(m);
-    else log.info("AUTH", `key-access: key "${ctx.keyName}" skips adapter model "${m}" (not allowed)`);
+  for (const member of augmented) {
+    if (!keep.has(member)) {
+      if (!await permitsTarget(ctx, member, ancestors)) continue;
+      if (ctx.modelBudgets && !(await inspectKeyRoute(ctx, member, { ancestors })).eligible) continue;
+    }
+    out.push(member);
   }
   return out;
 }
 
-/** /v1/models: a restricted key sees only the combos and models it may call. */
 export async function filterModelsListForKey(ctx, list) {
-  if (!ctx || !Array.isArray(list)) return list;
-  const sets = await getAllowSets(ctx);
+  if (!ctx?.policy || !Array.isArray(list)) return list;
+  const sets = await getAccessSets(ctx);
   const out = [];
   for (const entry of list) {
     if (!entry?.id) continue;
+    const providers = KEY_ACCESS_PROVIDER_AS_MODEL_KINDS.includes(entry.kind);
     if (entry.owned_by === KEY_ACCESS_COMBO_OWNER) {
-      if (sets.combos.has(lower(entry.id))) out.push(entry);
-      continue;
+      if (!permits(ctx, sets.combos.has(lower(entry.id)))) continue;
+      if (ctx.policy.block) {
+        const eligible = await filterComboMembers(ctx, entry.id, sets.catalog.get(entry.id), { providers });
+        if (!eligible?.length) continue;
+      }
+    } else {
+      const info = await getModelInfo(entry.id);
+      if (!info?.provider) continue;
+      const listed = providers ? sets.providers.has(lower(info.provider)) : sets.models.has(canonicalModel(info.provider, info.model));
+      if (!permits(ctx, listed)) continue;
     }
-    const info = await getModelInfo(entry.id);
-    if (!info?.provider) continue;
-    if (KEY_ACCESS_PROVIDER_AS_MODEL_KINDS.includes(entry.kind)) {
-      if (sets.providers.has(lower(info.provider))) out.push(entry);
-      continue;
-    }
-    if (sets.models.has(canonicalModel(info.provider, info.model))) out.push(entry);
+    out.push(entry);
   }
   return out;
+}
+
+// Evaluate the configured route without choosing a provider account. Keep the
+// outer combo's allow grant, but check a blocklist and budgets at every leaf.
+export async function inspectKeyRoute(ctx, requested, { operation, service, ancestors = [], inherited = false, settings } = {}) {
+  const combos = new Map((await getCombos()).map(combo => [combo.name, combo]));
+  const usage = ctx?.modelBudgets ? await getMonthlyModelUsage(ctx.apiKey) : null;
+  const sets = ctx?.policy ? await getAccessSets(ctx) : null;
+  const targets = [];
+  let budgetHit = false;
+  const isPreview = operation === "auto";
+  if (isPreview) {
+    service = combos.get(requested)?.kind;
+    if (!service) {
+      const { provider, model } = await getModelInfo(requested);
+      const entry = provider && getModelsByProviderId(provider).find(candidate => candidate.id === model);
+      service = entry?.kind || entry?.type || "llm";
+    }
+    operation = ({ webSearch: "search", webFetch: "fetch" })[combos.get(requested)?.kind];
+    const webModel = /^([^/]+)\/(search|fetch)$/.exec(requested);
+    if (!operation && webModel) {
+      requested = webModel[1];
+      operation = webModel[2];
+    }
+  }
+
+  // These calls depend on the input or combo strategy. Show them separately
+  // from ordinary failover seats and never let them admit a denied target.
+  async function previewExtra(name, members, path, isCombo) {
+    if (!settings || operation || (service && !["llm", "imageToText"].includes(service))) return;
+    const cfg = settings.comboStrategies?.[name] || {};
+    const strategy = isCombo && (cfg.fallbackStrategy || settings.comboStrategy || "fallback");
+    if (strategy === "fusion") {
+      if (members.length > 1 && cfg.judgeModel?.trim()) await visit(cfg.judgeModel.trim(), path, true, "fusion judge");
+      return;
+    }
+    const adapters = new Set();
+    for (const cap of ["vision", "pdf", "audioInput", "videoInput"]) {
+      for (const m of augmentModelsWithCapacityAdapter(members, new Set([cap]), settings)) {
+        if (!members.includes(m)) adapters.add(m);
+      }
+    }
+    for (const m of adapters) await visit(m, path, false, "capacity adapter");
+    if (strategy === "smart" && members.length + adapters.size > 1) {
+      await visit(cfg.routerModel?.trim() || DEFAULT_SYSTEMONE_ROUTER_MODEL, path, true, "smart router");
+    }
+  }
+
+  async function visit(name, path, throughCombo, via) {
+    const expandsCombos = !throughCombo || (!operation && service !== "image" && service !== "tts");
+    const combo = !name.includes("/") && expandsCombos && combos.get(name);
+    let id = name;
+    let status = "eligible";
+    let children = null;
+    const applyPolicy = ctx?.policy && (!throughCombo || ctx.policy.block);
+    if (combo) {
+      children = [];
+      if (applyPolicy && !permits(ctx, sets.combos.has(lower(name)))) status = "blocked";
+      else if (path.includes(name)) status = "cycle";
+      else {
+        for (const member of combo.models || []) {
+          if (typeof member !== "string" || !member) continue;
+          if ((await visit(member, [...path, name], true, via)).eligible) children.push(member);
+        }
+        if (children.length) {
+          if (!via) await previewExtra(name, children, [...path, name], true);
+          return { eligible: true, members: children };
+        }
+        status = "no eligible members";
+      }
+    } else {
+      const info = operation ? { provider: resolveProviderId(name), model: operation } : await getModelInfo(name);
+      if (!info?.provider || !info.model) status = "unresolved";
+      else {
+        id = canonicalModel(info.provider, info.model);
+        const listed = operation ? sets?.providers.has(lower(info.provider)) : sets?.models.has(id);
+        if (applyPolicy && !permits(ctx, listed)) status = "blocked";
+        else if (Object.hasOwn(ctx?.modelBudgets || {}, id)) {
+          if ((usage.spend[id] ?? 0) >= ctx.modelBudgets[id]) {
+            status = "model budget reached";
+            budgetHit = true;
+          } else if (!hasCostMeter(operation || service, info.provider) || via === "smart router") status = "unmetered operation";
+        } else if (ctx?.monthlyCostLimitUsd != null && !operation && !hasCostMeter(service, info.provider)) {
+          status = "unmetered operation";
+        }
+        if (status === "eligible" && ctx?.monthlyTokenLimit != null &&
+            (!hasTokenMeter(operation || service, info.provider) || via === "smart router")) {
+          status = "unmetered operation";
+        }
+      }
+    }
+    const usageThreshold = !combo && status === "eligible" ? ctx?.providerUsageLimits?.[id.split("/")[0]] : undefined;
+    if (isPreview && usageThreshold === 0) status = "blocked by 0% provider threshold";
+    targets.push({ target: id, path: [...path, name], status, via, ...(usageThreshold > 0 && { usageThreshold }) });
+    if (status === "eligible" && !throughCombo && !combo && !via) await previewExtra(name, [name], [name], false);
+    return { eligible: status === "eligible", members: children };
+  }
+  const route = await visit(requested, ancestors, inherited);
+  return { ...route, targets, budgetHit, resetsAt: usage?.resetsAt };
+}
+
+export async function dispatchWithinModelBudget(ctx, name, members, dispatch, options) {
+  if (!ctx?.modelBudgets && (ctx?.monthlyTokenLimit == null || !options)) return dispatch(members);
+  const route = await inspectKeyRoute(ctx, name, options);
+  if (!route.eligible) {
+    if (route.budgetHit) return modelBudgetResponse(route.resetsAt);
+    if (route.targets.some(row => row.status === "unmetered operation")) return unmeteredOperation(name, ctx);
+    return keyAccessDeniedResponse(ctx, name);
+  }
+  return dispatch(route.members);
 }

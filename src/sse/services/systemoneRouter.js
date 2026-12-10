@@ -1,3 +1,5 @@
+import { hasModelBudget } from "./modelBudgets.js";
+import { permitsResolvedModel } from "./keyAccess.js";
 import { getModelInfo } from "../services/model.js";
 import { getProviderCredentials } from "../services/auth.js";
 import { checkAndRefreshToken } from "../services/tokenRefresh.js";
@@ -30,6 +32,7 @@ export async function resolveSmartChoice({
   body,
   models,
   routerModel = DEFAULT_SYSTEMONE_ROUTER_MODEL,
+  keyAccess,
   log,
   timeoutMs = DEFAULT_SYSTEMONE_TIMEOUT_MS,
 }) {
@@ -56,8 +59,11 @@ export async function resolveSmartChoice({
     }
 
     const { provider, model } = modelInfo;
-    const credentials = await getProviderCredentials(provider, new Set(), model);
-    if (!credentials || credentials.allRateLimited) {
+    if (keyAccess?.policy?.block && !await permitsResolvedModel(keyAccess, provider, model)) return null;
+    // The internal classifier has no key-attributed usage meter.
+    if (keyAccess?.monthlyTokenLimit != null || hasModelBudget(keyAccess, provider, model)) return null;
+    const credentials = await getProviderCredentials(provider, null, model, { keyAccess });
+    if (!credentials || credentials.allRateLimited || credentials.providerQuotaError) {
       log?.warn?.("COMBO", `smart-router: no credentials available for router provider "${provider}"`);
       return null;
     }

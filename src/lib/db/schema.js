@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 10;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -87,6 +87,13 @@ export const TABLES = {
       // syncSchemaFromTables() on boot; existing rows read as unrestricted (0).
       accessRestricted: "INTEGER DEFAULT 0",
       accessAllow: "TEXT",
+      accessBlock: "TEXT",
+      modelBudgets: "TEXT",
+      monthlyCostLimitUsd: "REAL CHECK (monthlyCostLimitUsd >= 0)",
+      monthlyTokenLimit: "INTEGER CHECK (monthlyTokenLimit >= 0)",
+      providerUsageLimits: "TEXT",
+      quotaWindowHours: "INTEGER",
+      quotaWindowStartedAt: "TEXT",
     },
     indexes: ["CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)"],
   },
@@ -110,6 +117,49 @@ export const TABLES = {
     primaryKey: "PRIMARY KEY (scope, key)",
     indexes: ["CREATE INDEX IF NOT EXISTS idx_kv_scope ON kv(scope)"],
   },
+  keyQuotaLeases: {
+    columns: {
+      apiKey: "TEXT PRIMARY KEY",
+      owner: "TEXT NOT NULL",
+      expiresAt: "INTEGER NOT NULL",
+    },
+  },
+  keyMonthlySpend: {
+    columns: {
+      apiKey: "TEXT NOT NULL",
+      month: "TEXT NOT NULL",
+      spentUsd: "REAL NOT NULL DEFAULT 0",
+    },
+    primaryKey: "PRIMARY KEY (apiKey, month)",
+  },
+  keyModelSpend: {
+    columns: {
+      apiKey: "TEXT NOT NULL",
+      month: "TEXT NOT NULL",
+      modelId: "TEXT NOT NULL",
+      spentUsd: "REAL NOT NULL DEFAULT 0",
+    },
+    primaryKey: "PRIMARY KEY (apiKey, month, modelId)",
+  },
+  keyMonthlyTokens: {
+    columns: {
+      apiKey: "TEXT NOT NULL",
+      month: "TEXT NOT NULL",
+      usedTokens: "INTEGER NOT NULL DEFAULT 0",
+    },
+    primaryKey: "PRIMARY KEY (apiKey, month)",
+  },
+  keyWindowUsage: {
+    columns: {
+      apiKey: "TEXT NOT NULL",
+      startsAt: "TEXT NOT NULL",
+      resetsAt: "TEXT NOT NULL",
+      spentUsd: "REAL NOT NULL DEFAULT 0",
+      usedTokens: "INTEGER NOT NULL DEFAULT 0",
+    },
+    primaryKey: "PRIMARY KEY (apiKey, startsAt, resetsAt)",
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_kwu_key_reset ON keyWindowUsage(apiKey, resetsAt)"],
+  },
   usageHistory: {
     columns: {
       id: "INTEGER PRIMARY KEY AUTOINCREMENT",
@@ -129,6 +179,7 @@ export const TABLES = {
     },
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_uh_key_ts ON usageHistory(apiKey, timestamp)",
       "CREATE INDEX IF NOT EXISTS idx_uh_provider ON usageHistory(provider)",
       "CREATE INDEX IF NOT EXISTS idx_uh_model ON usageHistory(model)",
       "CREATE INDEX IF NOT EXISTS idx_uh_conn ON usageHistory(connectionId)",

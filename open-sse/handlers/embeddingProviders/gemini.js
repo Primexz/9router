@@ -6,6 +6,7 @@ function modelPath(model) {
 }
 
 export default {
+  reportsUsage: false,
   buildUrl: (model, creds, { input } = {}) => {
     const apiKey = creds.apiKey || creds.accessToken;
     const path = modelPath(model);
