@@ -77,10 +77,10 @@ export async function handleSearch(request) {
   const keyAccessDenied = await enforceKeyAccessProvider(keyAccess, providerInput, comboModels);
   if (keyAccessDenied) return keyAccessDenied;
   return runWithKeyQuota(keyAccess, () => dispatchWithinModelBudget(keyAccess, providerInput, comboModels,
-    (comboModels) => dispatchSearch({ request, body, providerInput, comboModels, apiKey, settings }), { operation: "search" }));
+    (comboModels) => dispatchSearch({ request, body, providerInput, comboModels, apiKey, settings, keyAccess }), { operation: "search" }));
 }
 
-async function dispatchSearch({ request, body, providerInput, comboModels, apiKey, settings }) {
+async function dispatchSearch({ request, body, providerInput, comboModels, apiKey, settings, keyAccess }) {
   if (comboModels) {
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[providerInput]?.fallbackStrategy || settings.comboStrategy || "fallback";
@@ -89,7 +89,7 @@ async function dispatchSearch({ request, body, providerInput, comboModels, apiKe
     return handleComboChat({
       body,
       models: comboModels,
-      handleSingleModel: (b, m) => handleSingleProviderSearch(b, m, request, apiKey, settings),
+      handleSingleModel: (b, m) => handleSingleProviderSearch(b, m, request, apiKey, settings, keyAccess),
       log,
       comboName: providerInput,
       comboStrategy,
@@ -97,10 +97,10 @@ async function dispatchSearch({ request, body, providerInput, comboModels, apiKe
     });
   }
 
-  return handleSingleProviderSearch(body, providerInput, request, apiKey, settings);
+  return handleSingleProviderSearch(body, providerInput, request, apiKey, settings, keyAccess);
 }
 
-async function handleSingleProviderSearch(body, providerInput, request, apiKey, settings) {
+async function handleSingleProviderSearch(body, providerInput, request, apiKey, settings, keyAccess) {
   const query = body.query;
   const providerId = resolveProviderId(providerInput);
   const resolvedProvider = AI_PROVIDERS[providerId];
@@ -174,17 +174,18 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
     // Provider that actually owns the connection in use — differs from
     // providerId once we fall back, and error locks must be attributed to it.
     let credentialProviderId = providerId;
-    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, searchLockKey);
+    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, searchLockKey, { keyAccess });
 
     // Fall back to the related chat provider's credentials when this search
     // provider has none of its own (one key, chat + search).
     if (!credentials && fallbackProviderId) {
-      credentials = await getProviderCredentials(fallbackProviderId, excludeConnectionIds, searchLockKey);
+      credentials = await getProviderCredentials(fallbackProviderId, excludeConnectionIds, searchLockKey, { keyAccess });
       if (credentials) {
         credentialProviderId = fallbackProviderId;
         log.info("AUTH", `\x1b[32m${providerId} reusing ${fallbackProviderId} credentials\x1b[0m`);
       }
     }
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {

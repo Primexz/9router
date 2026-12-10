@@ -218,6 +218,7 @@ export function parseGrokCliBilling(billing, user = null) {
     quotas["Prepaid"] = {
       used: 0,
       total: prepaid,
+      isCreditBalance: true,
       remainingPercentage: 100,
       resetAt: null,
       unlimited: false,
@@ -273,6 +274,7 @@ export function parseGrokCliBilling(billing, user = null) {
       quotas.Credits = {
         used: 0,
         total: remaining > 0 ? remaining : 1,
+        isCreditBalance: true,
         remainingPercentage: remaining > 0 ? 100 : 0,
         resetAt: periodEnd,
         unlimited: false,

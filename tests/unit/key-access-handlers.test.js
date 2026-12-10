@@ -314,6 +314,21 @@ it("checks provider thresholds for Codex image and transcription and Copilot emb
   }
 });
 
+it.each([
+  ["fetch", "ollama", "ollama"],
+  ["search", "kimi", "kimi"],
+  ["tts", "minimax", "minimax/speech-2.8-hd"],
+])("checks generic provider thresholds on %s requests", async (kind, provider, target) => {
+  fx.keys["sk-open"].providerUsageLimits = { [provider]: 50 };
+  mocks.getProviderCredentials.mockImplementation(async (id, _, __, { keyAccess }) => {
+    expect(id).toBe(provider);
+    expect(keyAccess.providerUsageLimits[id]).toBe(50);
+    return { providerQuotaError: new Response(null, { status: 429 }) };
+  });
+  const [, call] = handlers.find(([name]) => name === kind);
+  expect((await call(target, "sk-open")).status).toBe(429);
+});
+
 describe("video: a body without a readable model is denied for restricted keys", () => {
   it("multipart / no model -> 403 for restricted, untouched for unrestricted", async () => {
     const noModel = (k) => handleVideoCreate(post("/v1/videos/generations", { prompt: "x" }, k), "generations");

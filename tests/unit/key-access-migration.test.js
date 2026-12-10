@@ -163,11 +163,12 @@ describe("API key quota modes", () => {
       { providerUsageLimits: { github: 101 } },
       { providerUsageLimits: { codex: "50" } },
       { providerUsageLimits: { openai: 50 } },
+      { providerUsageLimits: { deepseek: 50 } },
     ]) expect((await create(fields)).status).toBe(400);
 
     const { id } = await (await create({ monthlyTokenLimit: 500, modelBudgets: { "openai/gpt-4o": 3 } })).json();
     const update = (fields) => single.PUT(payload(fields), { params: Promise.resolve({ id }) });
-    const providerUsageLimits = { codex: 50, github: 0 };
+    const providerUsageLimits = { codex: 50, github: 0, groq: 80 };
     expect((await update({ providerUsageLimits })).status).toBe(400);
     expect((await update({ providerUsageLimits, monthlyTokenLimit: null })).status).toBe(200);
     expect((await update({ isActive: false })).status).toBe(200);
@@ -181,6 +182,10 @@ describe("API key quota modes", () => {
     const previewUsage = (fields) => preview.POST(payload({ target: "cx/gpt-5", ...fields }));
     expect(await (await previewUsage({ providerUsageLimits })).json()).toMatchObject({
       eligible: true, targets: expect.arrayContaining([expect.objectContaining({ target: "codex/gpt-5", usageThreshold: 50 })]),
+    });
+    const groqPreview = await preview.POST(payload({ target: "groq/llama-3.3-70b-versatile", providerUsageLimits }));
+    expect(await groqPreview.json()).toMatchObject({
+      eligible: true, targets: expect.arrayContaining([expect.objectContaining({ usageThreshold: 80 })]),
     });
     expect(await (await previewUsage({ monthlyTokenLimit: 0 })).json()).toMatchObject({
       eligible: false, reason: "Monthly token limit reached.",

@@ -46,11 +46,13 @@ import {
  */
 // provider → usage handler (ctx carries every arg each handler needs)
 const USAGE_HANDLERS = {
-  github: (c) => getGitHubUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
+  github: (c) => getGitHubUsage(c.accessToken, c.providerSpecificData, c.proxyOptions, c.signal),
   "gemini-cli": (c) => getGeminiUsage(c.accessToken, c.providerDataWithProjectId, c.proxyOptions),
   antigravity: (c) => getAntigravityUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   claude: (c) => getClaudeUsage(c.accessToken, c.proxyOptions, { force: c.force }),
-  codex: (c) => getCodexUsage(c.accessToken, c.proxyOptions, { providerSpecificData: c.providerSpecificData }),
+  codex: (c) => getCodexUsage(c.accessToken, c.proxyOptions, {
+    providerSpecificData: c.providerSpecificData, accountId: c.codexAccountId, signal: c.signal,
+  }),
   kiro: (c) => getKiroUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   qoder: (c) => getQoderUsageFor(c),
   "qoder-cn": (c) => getQoderUsageFor(c),
@@ -101,7 +103,7 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
     ...(projectId ? { projectId } : {}),
   };
 
-  const handler = USAGE_HANDLERS[provider];
+  const handler = Object.hasOwn(USAGE_HANDLERS, provider) ? USAGE_HANDLERS[provider] : null;
   if (!handler) return { message: `Usage API not implemented for ${provider}` };
   return await handler({
     provider,
@@ -112,5 +114,7 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
     providerDataWithProjectId,
     proxyOptions,
     force: options.force === true,
+    signal: options.signal,
+    codexAccountId: options.codexAccountId,
   });
 }

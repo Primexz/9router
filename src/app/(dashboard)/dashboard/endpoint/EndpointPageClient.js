@@ -1032,7 +1032,7 @@ export default function APIPageClient({ machineId }) {
                       </span>
                     )}
                     {Object.entries(key.providerUsageLimits || {}).map(([provider, percent]) => (
-                      <span key={provider}>{PROVIDER_USAGE_LABELS[provider]} · {percent}% threshold</span>
+                      <span key={provider}>{PROVIDER_USAGE_LABELS[provider] || provider} · {percent}% threshold</span>
                     ))}
                     {Object.keys(key.modelBudgets || {}).length > 0 && (
                       <span>Model budgets ({Object.keys(key.modelBudgets).length})</span>

@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import { Button, Input, Modal, ModelSelectModal, Select } from "@/shared/components";
-import { PROVIDER_USAGE_LABELS, readKeyQuota } from "@/shared/utils/keyQuota.js";
+import { PROVIDER_USAGE_LABELS, PROVIDER_USAGE_OPTIONS, readKeyQuota } from "@/shared/utils/keyQuota.js";
 
 import KeyAccessControls from "./KeyAccessControls";
 
@@ -44,11 +44,14 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
     const access = mode === "all" ? { restricted: false } : { restricted: true, [mode]: entries };
     if (limitType === "usd" && usdLimit === "") throw new Error("Enter a monthly USD amount.");
     if (limitType === "tokens" && tokenLimit === "") throw new Error("Enter a monthly token amount.");
+    if (limitType === "provider" && Object.values(providerLimits).some(value => value === "")) {
+      throw new Error("Enter a percentage for every selected provider.");
+    }
     const quota = readKeyQuota({
       monthlyCostLimitUsd: limitType === "usd" ? Number(usdLimit) : null,
       monthlyTokenLimit: limitType === "tokens" ? Number(tokenLimit) : null,
       providerUsageLimits: limitType === "provider" ? Object.fromEntries(
-        Object.entries(providerLimits).filter(([, value]) => value !== "").map(([provider, value]) => [provider, Number(value)])
+        Object.entries(providerLimits).map(([provider, value]) => [provider, Number(value)])
       ) : null,
     });
     return { access, modelBudgets, ...quota };
@@ -102,6 +105,7 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const editing = Boolean(apiKey.id);
+  const availableProviders = PROVIDER_USAGE_OPTIONS.filter(({ value }) => !Object.hasOwn(providerLimits, value));
 
   async function submit(event) {
     event.preventDefault();
@@ -154,16 +158,30 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
         {limitType === "provider" && (
           <fieldset className="flex flex-col gap-2">
             <legend className="mb-1 text-sm font-medium">Account usage thresholds</legend>
-            <div className="grid gap-2 sm:grid-cols-2">
-              {Object.entries(PROVIDER_USAGE_LABELS).map(([provider, label]) => (
-                <Input key={provider} id={`key-provider-${provider}`} label={`${label} (%)`} type="number" min="0" max="100" step="any"
-                  value={providerLimits[provider] ?? ""} placeholder="No threshold"
-                  onChange={event => setProviderLimits(values => ({ ...values, [provider]: event.target.value }))} />
-              ))}
-            </div>
             <p className="text-xs text-text-muted">
-              A threshold counts all activity on each connected account. Codex checks its 5-hour and weekly windows.
+              A threshold counts all activity on each connected account. Requests stop when an applicable quota window reaches the threshold.
             </p>
+            {Object.entries(providerLimits).map(([provider, percent]) => {
+              const label = PROVIDER_USAGE_LABELS[provider] || provider;
+              return (
+                <div key={provider} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
+                  <Input id={`key-provider-${provider}`} label={`${label} (%)`} type="number" min="0" max="100" step="any"
+                    value={percent} placeholder="50"
+                    onChange={event => setProviderLimits(values => ({ ...values, [provider]: event.target.value }))} />
+                  <Button type="button" size="sm" variant="ghost" aria-label={`Remove ${label} threshold`}
+                    onClick={() => setProviderLimits(values => Object.fromEntries(
+                      Object.entries(values).filter(([id]) => id !== provider)
+                    ))}>Remove</Button>
+                </div>
+              );
+            })}
+            {availableProviders.length > 0 && (
+              <Select aria-label="Add provider" placeholder="Add provider" value="" options={availableProviders}
+                onChange={event => {
+                  const provider = event.target.value;
+                  setProviderLimits(values => ({ ...values, [provider]: "" }));
+                }} />
+            )}
           </fieldset>
         )}
         <fieldset className="flex flex-col gap-2">

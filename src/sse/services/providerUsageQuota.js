@@ -1,5 +1,4 @@
-import { getCodexUsage } from "open-sse/services/usage/codex.js";
-import { getGitHubUsage } from "open-sse/services/usage/github.js";
+import { getUsageForProvider } from "open-sse/services/usage.js";
 import { getModelQuotaFamily } from "open-sse/config/providerModels.js";
 import { resolveCodexAccountId, resolveCodexImageAccountId } from "open-sse/shared/codexAccount.js";
 import { errorResponse, PROVIDER_QUOTA_HEADER } from "open-sse/utils/error.js";
@@ -9,13 +8,13 @@ const USAGE_TIMEOUT_MS = 5_000;
 const pendingUsage = new Map();
 
 function fetchUsage(provider, credentials, service) {
-  const { connectionId, accessToken, providerSpecificData: data = {} } = credentials;
+  const { connectionId, accessToken, apiKey, providerSpecificData: data = {} } = credentials;
   const accountId = provider === "codex"
     ? (service === "image" ? resolveCodexImageAccountId(credentials) : resolveCodexAccountId(data))
     : null;
-  const key = JSON.stringify([connectionId, accountId]);
+  const key = JSON.stringify([provider, connectionId, accountId]);
   const pending = pendingUsage.get(key);
-  if (pending && pending.accessToken === accessToken) return pending.promise;
+  if (pending && pending.accessToken === accessToken && pending.apiKey === apiKey) return pending.promise;
 
   const proxyOptions = {
     connectionProxyEnabled: data.connectionProxyEnabled === true,
@@ -26,13 +25,15 @@ function fetchUsage(provider, credentials, service) {
     strictProxy: data.strictProxy === true,
   };
   const signal = AbortSignal.timeout(USAGE_TIMEOUT_MS);
-  const request = provider === "codex"
-    ? getCodexUsage(accessToken, proxyOptions, { accountId, signal })
-    : getGitHubUsage(accessToken, data, proxyOptions, signal);
-  const promise = request.catch(() => null).finally(() => {
+  const request = getUsageForProvider({ ...credentials, provider }, proxyOptions, { codexAccountId: accountId, signal });
+  const finished = request.catch(() => null).finally(() => {
     if (pendingUsage.get(key)?.promise === promise) pendingUsage.delete(key);
   });
-  pendingUsage.set(key, { accessToken, promise });
+  // Some usage adapters have their own network timeout. Bound admission time
+  // and keep sharing the probe while the adapter finishes in the background.
+  const deadline = new Promise(resolve => signal.addEventListener("abort", () => resolve(null), { once: true }));
+  const promise = Promise.race([finished, deadline]);
+  pendingUsage.set(key, { accessToken, apiKey, promise });
   return promise;
 }
 
@@ -60,8 +61,24 @@ function copilotWindows(usage, localCreditLimit) {
   return windows;
 }
 
+function genericWindows(quotas) {
+  const windows = [];
+  for (const window of Object.values(quotas)) {
+    if (!window || window.unlimited || window.isCreditBalance) continue;
+    const { remainingPercentage, total, used, remaining, resetAt } = window;
+    let percent;
+    if (window.usageKnown === false) percent = NaN;
+    else if (Number.isFinite(remainingPercentage)) percent = 100 - remainingPercentage;
+    else if (Number.isFinite(total) && total > 0) {
+      if (Number.isFinite(used) && used >= 0) percent = 100 * used / total;
+      else if (Number.isFinite(remaining) && remaining >= 0) percent = 100 * (1 - remaining / total);
+    }
+    if (percent !== undefined) windows.push({ percent: Math.max(0, percent), resetAt });
+  }
+  return windows;
+}
+
 function evaluateProviderUsage(provider, model, threshold, usage, localCreditLimit) {
-  if (threshold === 0) return { status: 429 };
   if (!usage?.quotas) return { status: 503 };
 
   let windows;
@@ -76,8 +93,10 @@ function evaluateProviderUsage(provider, model, threshold, usage, localCreditLim
     if (limitReached && !windows.some(window => window.percent >= threshold)) {
       return { status: 429 };
     }
-  } else {
+  } else if (provider === "github") {
     windows = copilotWindows(usage, localCreditLimit);
+  } else {
+    windows = genericWindows(usage.quotas);
   }
 
   const blocked = windows.filter(window => window.percent >= threshold);
@@ -93,13 +112,13 @@ function evaluateProviderUsage(provider, model, threshold, usage, localCreditLim
 }
 
 export async function checkProviderUsage(provider, model, threshold, credentials, service) {
-  const usage = threshold === 0 ? null : await fetchUsage(provider, credentials, service);
+  const usage = await fetchUsage(provider, credentials, service);
   return evaluateProviderUsage(provider, model, threshold, usage, credentials.providerSpecificData?.aiCreditLimit);
 }
 
 export function providerQuotaResponse(provider, denials) {
   const unavailable = denials.some(denial => denial.status === 503);
-  const label = PROVIDER_USAGE_LABELS[provider];
+  const label = PROVIDER_USAGE_LABELS[provider] || provider;
   const reset = Math.min(...denials.map(denial => denial.resetAtMs ?? Infinity));
   const headers = { [PROVIDER_QUOTA_HEADER]: "1" };
   if (!unavailable && Number.isFinite(reset)) headers["Retry-After"] = new Date(reset).toUTCString();

@@ -182,6 +182,38 @@ describe("provider quota admission", () => {
   it("blocks a zero threshold without a provider request", async () => {
     const result = await select("github", quotaOptions("github", 0));
     expect(result.providerQuotaError.status).toBe(429);
+    expect(mocks.getProviderConnections).not.toHaveBeenCalled();
     expect(mocks.proxyAwareFetch).not.toHaveBeenCalled();
+  });
+
+  it("uses a registered API-key provider's finite usage windows for account fallback", async () => {
+    mocks.getProviderConnections.mockResolvedValue([
+      { id: "first", authType: "apikey", apiKey: "test-first" },
+      { id: "second", authType: "apikey", apiKey: "test-second" },
+    ]);
+    function quotaSnapshot(requestsRemaining, tokensRemaining) {
+      return new Response(null, { headers: {
+        "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-requests": String(requestsRemaining),
+        "x-ratelimit-limit-tokens": "1000", "x-ratelimit-remaining-tokens": String(tokensRemaining),
+        "x-ratelimit-reset-requests": "1m", "x-ratelimit-reset-tokens": "2m",
+      } });
+    }
+    mocks.proxyAwareFetch.mockResolvedValueOnce(quotaSnapshot(85, 500)).mockResolvedValueOnce(quotaSnapshot(85, 800));
+
+    expect((await select("groq", quotaOptions("groq"))).connectionId).toBe("second");
+    mocks.proxyAwareFetch.mockResolvedValueOnce(quotaSnapshot(40, 950)).mockResolvedValueOnce(quotaSnapshot(45, 600));
+    const { providerQuotaError } = await select("groq", quotaOptions("groq"));
+    expect(providerQuotaError.status).toBe(429);
+    expect(providerQuotaError.headers.get("Retry-After")).toBeTruthy();
+  });
+
+  it("checks a registered OAuth provider's reported percentage", async () => {
+    mocks.proxyAwareFetch.mockResolvedValueOnce(Response.json({
+      five_hour: { utilization: 49, resets_at: sessionReset },
+      seven_day: { utilization: 51, resets_at: weeklyReset },
+    }));
+    const { providerQuotaError } = await select("claude", quotaOptions("claude"));
+    expect(providerQuotaError.status).toBe(429);
+    expect(providerQuotaError.headers.get("Retry-After")).toBe(new Date(weeklyReset).toUTCString());
   });
 });

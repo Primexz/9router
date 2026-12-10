@@ -61,6 +61,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
   const providerId = resolveProviderId(provider);
   const threshold = options?.keyAccess?.providerUsageLimits?.[providerId];
   if (threshold == null) return selectWithCodexRecovery(provider, excludeConnectionIds, model, options);
+  if (threshold === 0) return { providerQuotaError: providerQuotaResponse(providerId, [{ status: 429 }]) };
 
   const excluded = new Set(excludeConnectionIds instanceof Set ? excludeConnectionIds : excludeConnectionIds ? [excludeConnectionIds] : []);
   const denials = [];
@@ -76,7 +77,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     let refreshed = credentials;
     let denial;
     try {
-      if (threshold !== 0) refreshed = await checkAndRefreshToken(providerId, credentials);
+      refreshed = await checkAndRefreshToken(providerId, credentials);
       denial = await checkProviderUsage(providerId, model, threshold, refreshed, options.service);
     } catch {
       denial = { status: 503 };

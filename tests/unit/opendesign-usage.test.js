@@ -159,6 +159,7 @@ describe("getUsageForProvider(opendesign-go)", () => {
     expect(usage.quotas["Balance ($)"]).toEqual({
       used: 0,
       total: 1.1,
+      isCreditBalance: true,
       remainingPercentage: 100,
       resetAt: null,
       unlimited: false,

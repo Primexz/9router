@@ -97,10 +97,10 @@ export async function handleFetch(request) {
   const keyAccessDenied = await enforceKeyAccessProvider(keyAccess, providerInput, comboModels);
   if (keyAccessDenied) return keyAccessDenied;
   return runWithKeyQuota(keyAccess, () => dispatchWithinModelBudget(keyAccess, providerInput, comboModels,
-    (comboModels) => dispatchFetch({ request, body, providerInput, comboModels, apiKey, settings }), { operation: "fetch" }));
+    (comboModels) => dispatchFetch({ request, body, providerInput, comboModels, apiKey, settings, keyAccess }), { operation: "fetch" }));
 }
 
-async function dispatchFetch({ request, body, providerInput, comboModels, apiKey, settings }) {
+async function dispatchFetch({ request, body, providerInput, comboModels, apiKey, settings, keyAccess }) {
   if (comboModels) {
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[providerInput]?.fallbackStrategy || settings.comboStrategy || "fallback";
@@ -109,7 +109,7 @@ async function dispatchFetch({ request, body, providerInput, comboModels, apiKey
     return handleComboChat({
       body,
       models: comboModels,
-      handleSingleModel: (b, m) => handleSingleProviderFetch(b, m, request, apiKey, settings),
+      handleSingleModel: (b, m) => handleSingleProviderFetch(b, m, request, apiKey, settings, keyAccess),
       log,
       comboName: providerInput,
       comboStrategy,
@@ -117,10 +117,10 @@ async function dispatchFetch({ request, body, providerInput, comboModels, apiKey
     });
   }
 
-  return handleSingleProviderFetch(body, providerInput, request, apiKey, settings);
+  return handleSingleProviderFetch(body, providerInput, request, apiKey, settings, keyAccess);
 }
 
-async function handleSingleProviderFetch(body, providerInput, request, apiKey, settings) {
+async function handleSingleProviderFetch(body, providerInput, request, apiKey, settings, keyAccess) {
   const targetUrl = body.url;
   const format = body.format;
   const maxCharacters = body.max_characters;
@@ -175,7 +175,8 @@ async function handleSingleProviderFetch(body, providerInput, request, apiKey, s
   const fetchLockKey = `webfetch:${providerId}`;
 
   while (true) {
-    const credentials = await getProviderCredentials(providerId, excludeConnectionIds, fetchLockKey);
+    const credentials = await getProviderCredentials(providerId, excludeConnectionIds, fetchLockKey, { keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
