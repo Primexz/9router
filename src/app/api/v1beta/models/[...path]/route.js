@@ -242,6 +242,7 @@ async function forwardGeminiNativeRequest(request, body, model, action) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, model, "gemini", modelId);
   if (keyAccessDenied) return keyAccessDenied;
+  if (keyAccess?.monthlyTokenLimit != null) return unmeteredOperation("Gemini-native speech", keyAccess);
   if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, "gemini", modelId))) return unmeteredOperation("Gemini-native speech");
   const excludeConnectionIds = new Set();
   const bodyText = JSON.stringify(body);

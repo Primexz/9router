@@ -71,13 +71,14 @@ export async function handleStt(request) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
+  if (keyAccess?.monthlyTokenLimit != null) return unmeteredOperation("Speech transcription", keyAccess);
   if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model)) && CREDENTIALED_PROVIDERS.has(provider) && provider !== "ollama-local") {
     return unmeteredOperation("Speech transcription");
   }
-  return runWithKeyQuota(keyAccess, () => dispatchStt({ request, formData, provider, model }), { resolvedModel: { provider, model } });
+  return runWithKeyQuota(keyAccess, () => dispatchStt({ request, formData, provider, model, keyAccess }), { resolvedModel: { provider, model } });
 }
 
-async function dispatchStt({ request, formData, provider, model }) {
+async function dispatchStt({ request, formData, provider, model, keyAccess }) {
   log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
 
   const modelTransport = await resolveCustomModelTransport(provider, model);
@@ -95,7 +96,8 @@ async function dispatchStt({ request, formData, provider, model }) {
   let lastStatus = null;
 
   while (true) {
-    let credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    let credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {

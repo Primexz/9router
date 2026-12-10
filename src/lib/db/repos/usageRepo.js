@@ -299,6 +299,11 @@ export async function saveRequestUsage(entry) {
           entry.cost, entry.apiKey, entry.timestamp.slice(0, 7),
         ]);
       }
+      if (entry.apiKey && (promptTokens || completionTokens)) {
+        db.run("UPDATE keyMonthlyTokens SET usedTokens = usedTokens + ? WHERE apiKey = ? AND month = ?", [
+          Number(promptTokens) + Number(completionTokens), entry.apiKey, entry.timestamp.slice(0, 7),
+        ]);
+      }
 
       const dateKey = getLocalDateKey(entry.timestamp);
       const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);

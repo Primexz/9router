@@ -1,5 +1,7 @@
 import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES } from "../config/errorConfig.js";
 
+export const PROVIDER_QUOTA_HEADER = "x-9router-provider-quota";
+
 /**
  * Build OpenAI-compatible error response body
  * @param {number} statusCode - HTTP status code

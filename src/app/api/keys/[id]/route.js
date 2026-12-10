@@ -1,5 +1,5 @@
 import { resolveModelBudgets } from "@/sse/services/modelBudgets.js";
-import { isValidMonthlyCostLimit, MONTHLY_COST_LIMIT_ERROR } from "@/shared/utils/monthlyCostLimit.js";
+import { InvalidKeyQuotaError, KEY_QUOTA_FIELDS } from "@/shared/utils/keyQuota.js";
 import { NextResponse } from "next/server";
 import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
@@ -39,11 +39,8 @@ export async function PUT(request, { params }) {
       updateData.access = checked.value;
     }
 
-    if (body.monthlyCostLimitUsd !== undefined) {
-      if (!isValidMonthlyCostLimit(body.monthlyCostLimitUsd)) {
-        return NextResponse.json({ error: MONTHLY_COST_LIMIT_ERROR }, { status: 400 });
-      }
-      updateData.monthlyCostLimitUsd = body.monthlyCostLimitUsd;
+    for (const field of KEY_QUOTA_FIELDS) {
+      if (Object.hasOwn(body, field)) updateData[field] = body[field];
     }
 
     if (body.modelBudgets !== undefined) {
@@ -55,6 +52,7 @@ export async function PUT(request, { params }) {
 
     return NextResponse.json({ key: updated });
   } catch (error) {
+    if (error instanceof InvalidKeyQuotaError) return NextResponse.json({ error: error.message }, { status: 400 });
     console.log("Error updating key:", error);
     return NextResponse.json({ error: "Failed to update key" }, { status: 500 });
   }

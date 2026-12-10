@@ -19,6 +19,7 @@ import StatusAlert from "./components/StatusAlert";
 import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
 import KeyBudgetModal from "./components/KeyBudgetModal";
+import { PROVIDER_USAGE_LABELS } from "@/shared/utils/keyQuota";
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -1015,12 +1016,24 @@ export default function APIPageClient({ machineId }) {
                     <p className="text-xs text-orange-500 mt-1">Paused</p>
                   )}
                   <div className="flex items-center flex-wrap gap-2 mt-1 text-xs text-text-muted">
+                    {key.monthlyCostLimitUsd == null && key.monthlyTokenLimit == null && !key.providerUsageLimits && (
+                      <span>No key-wide limit</span>
+                    )}
                     {key.monthlyUsage && (
                       <span>
                         ${Number(key.monthlyUsage.spentUsd.toPrecision(6))} of ${key.monthlyCostLimitUsd} used
                         {" · "}Resets {key.monthlyUsage.resetsAt.slice(0, 10)} UTC
                       </span>
                     )}
+                    {key.monthlyTokenUsage && (
+                      <span>
+                        {key.monthlyTokenUsage.usedTokens.toLocaleString()} of {key.monthlyTokenLimit.toLocaleString()} tokens used
+                        {" · "}Resets {key.monthlyTokenUsage.resetsAt.slice(0, 10)} UTC
+                      </span>
+                    )}
+                    {Object.entries(key.providerUsageLimits || {}).map(([provider, percent]) => (
+                      <span key={provider}>{PROVIDER_USAGE_LABELS[provider]} · {percent}% threshold</span>
+                    ))}
                     {Object.keys(key.modelBudgets || {}).length > 0 && (
                       <span>Model budgets ({Object.keys(key.modelBudgets).length})</span>
                     )}

@@ -130,6 +130,7 @@ export async function handleVideoCreate(request, action) {
   );
   if (keyAccessDenied) return keyAccessDenied;
   if (!model && keyAccess?.modelBudgets) return unmeteredOperation("Video generation with unspecified model");
+  if (keyAccess?.monthlyTokenLimit != null) return unmeteredOperation("Video generation", keyAccess);
   if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model))) return unmeteredOperation("Video generation");
 
   // Strip the provider prefix (e.g. "xai/grok-imagine-video") before forwarding;

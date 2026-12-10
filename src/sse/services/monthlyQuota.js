@@ -1,23 +1,41 @@
 import { modelBudgetExceeded } from "./modelBudgets.js";
 import { randomUUID } from "node:crypto";
 import { getAdapter } from "@/lib/db/driver.js";
-import { getMonthlyKeyUsage } from "@/lib/db/repos/apiKeysRepo.js";
+import { getMonthlyKeyUsage, getMonthlyTokenUsage } from "@/lib/db/repos/apiKeysRepo.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
 const LEASE_MS = 60_000;
 
-export function quotaExceeded(resetsAt) {
-  return errorResponse(429, `Monthly API Cost limit reached. The allowance resets at ${resetsAt}.`, {
-    "Retry-After": new Date(resetsAt).toUTCString(),
-  });
+export async function checkMonthlyKeyQuota(ctx) {
+  const { apiKey, monthlyCostLimitUsd, monthlyTokenLimit } = ctx ?? {};
+  const usingTokens = monthlyTokenLimit != null;
+  const limit = usingTokens ? monthlyTokenLimit : monthlyCostLimitUsd;
+  if (limit == null) return null;
+  const usage = apiKey
+    ? await (usingTokens ? getMonthlyTokenUsage(apiKey) : getMonthlyKeyUsage(apiKey))
+    : {};
+  const used = usingTokens ? usage.usedTokens : usage.spentUsd;
+  if ((used ?? 0) < limit) return null;
+  const label = usingTokens ? "Monthly token limit" : "Monthly API Cost limit";
+  const { resetsAt } = usage;
+  return { message: resetsAt ? `${label} reached. The allowance resets at ${resetsAt}.` : `${label} reached.`, resetsAt };
 }
 
-export function unmeteredOperation(operation) {
-  return errorResponse(403, `${operation} has no API Cost meter and is unavailable for keys with a monthly limit.`);
+export async function enforceMonthlyQuota(ctx) {
+  const quota = await checkMonthlyKeyQuota(ctx);
+  if (!quota) return null;
+  return errorResponse(429, quota.message, quota.resetsAt ? {
+    "Retry-After": new Date(quota.resetsAt).toUTCString(),
+  } : null);
+}
+
+export function unmeteredOperation(operation, ctx) {
+  const meter = ctx?.monthlyTokenLimit != null ? "token" : "API Cost";
+  return errorResponse(403, `${operation} has no ${meter} meter and is unavailable for keys with a monthly limit.`);
 }
 
 export async function runWithKeyQuota(ctx, dispatch, { drainOnCancel = false, resolvedModel } = {}) {
-  if (ctx?.monthlyCostLimitUsd == null && !ctx?.modelBudgets) return dispatch();
+  if (ctx?.monthlyCostLimitUsd == null && ctx?.monthlyTokenLimit == null && !ctx?.modelBudgets) return dispatch();
   const db = await getAdapter();
   const key = ctx.apiKey;
   const owner = randomUUID();
@@ -44,10 +62,8 @@ export async function runWithKeyQuota(ctx, dispatch, { drainOnCancel = false, re
   let streaming = false;
   try {
     // A previous request may have settled between the access check and admission.
-    if (ctx.monthlyCostLimitUsd != null) {
-      const { spentUsd, resetsAt } = await getMonthlyKeyUsage(key);
-      if (spentUsd >= ctx.monthlyCostLimitUsd) return quotaExceeded(resetsAt);
-    }
+    const monthlyDenied = await enforceMonthlyQuota(ctx);
+    if (monthlyDenied) return monthlyDenied;
     if (resolvedModel) {
       const denied = await modelBudgetExceeded(ctx, resolvedModel.provider, resolvedModel.model);
       if (denied) return denied;

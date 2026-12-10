@@ -99,10 +99,10 @@ export async function handleSystemone(request) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
-  return runWithKeyQuota(keyAccess, () => dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url }), { resolvedModel: { provider, model } });
+  return runWithKeyQuota(keyAccess, () => dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url, keyAccess }), { resolvedModel: { provider, model } });
 }
 
-async function dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url }) {
+async function dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url, keyAccess }) {
   if (modelStr !== `${provider}/${model}`) {
     log.info("ROUTING", `${modelStr} → ${provider}/${model}`);
   } else {
@@ -115,7 +115,8 @@ async function dispatchSystemone({ body, modelStr, provider, model, customUpstre
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {

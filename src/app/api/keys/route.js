@@ -1,7 +1,7 @@
 import { resolveModelBudgets } from "@/sse/services/modelBudgets.js";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
-import { isValidMonthlyCostLimit, MONTHLY_COST_LIMIT_ERROR } from "@/shared/utils/monthlyCostLimit.js";
+import { InvalidKeyQuotaError, readKeyQuota } from "@/shared/utils/keyQuota.js";
 import { NextResponse } from "next/server";
 import { getApiKeys, createApiKey } from "@/lib/localDb";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
@@ -23,12 +23,10 @@ export async function GET() {
 export async function POST(request) {
   try {
     const body = await request.json();
-    const { name, monthlyCostLimitUsd = null, access = KEY_ACCESS_UNRESTRICTED } = body;
+    const { name, access = KEY_ACCESS_UNRESTRICTED } = body;
     const checked = validateKeyAccessInput(access);
     if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
-    if (!isValidMonthlyCostLimit(monthlyCostLimitUsd)) {
-      return NextResponse.json({ error: MONTHLY_COST_LIMIT_ERROR }, { status: 400 });
-    }
+    const quota = readKeyQuota(body);
 
     if (!name) {
       return NextResponse.json({ error: "Name is required" }, { status: 400 });
@@ -39,18 +37,19 @@ export async function POST(request) {
 
     // Always get machineId from server
     const machineId = await getConsistentMachineId();
-    const apiKey = await createApiKey(name, machineId, monthlyCostLimitUsd, checked.value, budgets);
+    const apiKey = await createApiKey(name, machineId, quota.monthlyCostLimitUsd, checked.value, budgets, quota);
 
     return NextResponse.json({
       key: apiKey.key,
       name: apiKey.name,
       id: apiKey.id,
       machineId: apiKey.machineId,
-      monthlyCostLimitUsd: apiKey.monthlyCostLimitUsd,
+      ...quota,
       access: apiKey.access,
       modelBudgets: apiKey.modelBudgets,
     }, { status: 201 });
   } catch (error) {
+    if (error instanceof InvalidKeyQuotaError) return NextResponse.json({ error: error.message }, { status: 400 });
     console.log("Error creating key:", error);
     return NextResponse.json({ error: "Failed to create key" }, { status: 500 });
   }

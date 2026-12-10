@@ -1,5 +1,6 @@
 import { AI_PROVIDERS } from "@/shared/constants/providers.js";
 import { getImageAdapter } from "open-sse/handlers/imageProviders/index.js";
+import { getEmbeddingAdapter } from "open-sse/handlers/embeddingProviders/index.js";
 import { getModelInfo } from "./model.js";
 import { validateModelBudgets, modelBudgetId } from "@/shared/utils/modelBudgets.js";
 import { getMonthlyModelUsage } from "@/lib/db/repos/apiKeysRepo.js";
@@ -32,6 +33,12 @@ export function hasCostMeter(service, provider) {
     return provider === "ollama-local" || !definition?.serviceKinds?.includes(service) || definition.noAuth || definition[`${service}Config`]?.authType === "none";
   }
   return true;
+}
+
+export function hasTokenMeter(service, provider) {
+  if (service === "image") return getImageAdapter(provider)?.reportsUsage === true;
+  if (service === "embedding") return getEmbeddingAdapter(provider)?.reportsUsage !== false;
+  return !service || ["llm", "imageToText", "systemone"].includes(service);
 }
 
 export async function modelBudgetExceeded(ctx, provider, model) {

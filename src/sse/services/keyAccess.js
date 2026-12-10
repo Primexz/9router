@@ -3,11 +3,11 @@
 import { augmentModelsWithCapacityAdapter } from "open-sse/services/capacityAdapter.js";
 import { DEFAULT_SYSTEMONE_ROUTER_MODEL } from "open-sse/services/systemoneRouter.js";
 import { getModelsByProviderId } from "open-sse/config/providerModels.js";
-import { hasCostMeter, modelBudgetExceeded, modelBudgetResponse } from "./modelBudgets.js";
+import { hasCostMeter, hasTokenMeter, modelBudgetExceeded, modelBudgetResponse } from "./modelBudgets.js";
 import { getMonthlyModelUsage } from "@/lib/db/repos/apiKeysRepo.js";
-import { quotaExceeded, unmeteredOperation } from "./monthlyQuota.js";
+import { enforceMonthlyQuota, unmeteredOperation } from "./monthlyQuota.js";
 import { extractClientApiKey } from "@/shared/utils/extractClientApiKey.js";
-import { getApiKeyByKey, getMonthlyKeyUsage } from "@/lib/db/repos/apiKeysRepo.js";
+import { getApiKeyByKey } from "@/lib/db/repos/apiKeysRepo.js";
 import { getCombos } from "@/lib/db/repos/combosRepo.js";
 import { getModelInfo, getComboModels } from "./model.js";
 import { resolveProviderId } from "@/shared/constants/providers.js";
@@ -27,7 +27,7 @@ const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
 
 /**
  * Access context for the request's key, or null when the request is
- * unrestricted (no recognized key, or a key with no access or cost limits).
+ * unrestricted (no recognized key, or a key with no access rules or quotas).
  * Keys are only authenticated elsewhere (middleware / requireApiKey); this only
  * decides what an identified key may call.
  */
@@ -39,7 +39,8 @@ export async function getKeyAccessContext(request) {
   // An explicitly empty blocklist permits even operations without a model field.
   const policy = access?.block?.length === 0 ? null : access;
   const modelBudgets = Object.keys(record?.modelBudgets || {}).length ? record.modelBudgets : null;
-  if (!policy && !modelBudgets && record?.monthlyCostLimitUsd == null) return null;
+  if (!policy && !modelBudgets && record?.monthlyCostLimitUsd == null &&
+      record?.monthlyTokenLimit == null && !record?.providerUsageLimits) return null;
   return {
     keyId: record.id,
     keyName: record.name || record.id,
@@ -47,6 +48,8 @@ export async function getKeyAccessContext(request) {
     modelBudgets,
     apiKey,
     monthlyCostLimitUsd: record.monthlyCostLimitUsd,
+    monthlyTokenLimit: record.monthlyTokenLimit,
+    providerUsageLimits: record.providerUsageLimits,
     _sets: null,
   };
 }
@@ -132,13 +135,6 @@ export function keyAccessDeniedResponse(ctx, requested) {
   return errorResponse(HTTP_STATUS.FORBIDDEN, keyAccessDeniedMessage(requested));
 }
 
-async function enforceMonthlyQuota(ctx) {
-  if (ctx?.monthlyCostLimitUsd == null) return null;
-  const { spentUsd, resetsAt } = await getMonthlyKeyUsage(ctx.apiKey);
-  if (spentUsd < ctx.monthlyCostLimitUsd) return null;
-  return quotaExceeded(resetsAt);
-}
-
 // Callers that expand combos pass their already-filtered members so admission
 // and dispatch use the same candidates.
 export async function enforceKeyAccess(ctx, requested, members) {
@@ -214,7 +210,8 @@ export async function inspectKeyRoute(ctx, requested, { operation, service, ance
   const sets = ctx?.policy ? await getAccessSets(ctx) : null;
   const targets = [];
   let budgetHit = false;
-  if (operation === "auto") {
+  const isPreview = operation === "auto";
+  if (isPreview) {
     service = combos.get(requested)?.kind;
     if (!service) {
       const { provider, model } = await getModelInfo(requested);
@@ -288,9 +285,15 @@ export async function inspectKeyRoute(ctx, requested, { operation, service, ance
         } else if (ctx?.monthlyCostLimitUsd != null && !operation && !hasCostMeter(service, info.provider)) {
           status = "unmetered operation";
         }
+        if (status === "eligible" && ctx?.monthlyTokenLimit != null &&
+            (!hasTokenMeter(operation || service, info.provider) || via === "smart router")) {
+          status = "unmetered operation";
+        }
       }
     }
-    targets.push({ target: id, path: [...path, name], status, via });
+    const usageThreshold = !combo && status === "eligible" ? ctx?.providerUsageLimits?.[id.split("/")[0]] : undefined;
+    if (isPreview && usageThreshold === 0) status = "blocked by 0% provider threshold";
+    targets.push({ target: id, path: [...path, name], status, via, ...(usageThreshold > 0 && { usageThreshold }) });
     if (status === "eligible" && !throughCombo && !combo && !via) await previewExtra(name, [name], [name], false);
     return { eligible: status === "eligible", members: children };
   }
@@ -299,11 +302,11 @@ export async function inspectKeyRoute(ctx, requested, { operation, service, ance
 }
 
 export async function dispatchWithinModelBudget(ctx, name, members, dispatch, options) {
-  if (!ctx?.modelBudgets) return dispatch(members);
+  if (!ctx?.modelBudgets && (ctx?.monthlyTokenLimit == null || !options)) return dispatch(members);
   const route = await inspectKeyRoute(ctx, name, options);
   if (!route.eligible) {
     if (route.budgetHit) return modelBudgetResponse(route.resetsAt);
-    if (route.targets.some(row => row.status === "unmetered operation")) return unmeteredOperation(name);
+    if (route.targets.some(row => row.status === "unmetered operation")) return unmeteredOperation(name, ctx);
     return keyAccessDeniedResponse(ctx, name);
   }
   return dispatch(route.members);

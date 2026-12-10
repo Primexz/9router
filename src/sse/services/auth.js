@@ -1,4 +1,4 @@
-import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
+import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
@@ -6,10 +6,40 @@ import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
+import { checkAndRefreshToken } from "./tokenRefresh.js";
+import { checkProviderUsage, providerQuotaResponse } from "./providerUsageQuota.js";
 import * as log from "../utils/logger.js";
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
+
+async function withSelectionLock(operation) {
+  const previous = selectionMutex;
+  let release;
+  selectionMutex = new Promise(resolve => { release = resolve; });
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
+}
+
+function recordRoundRobinUse(id, consecutiveUseCount) {
+  return updateProviderConnection(id, { lastUsedAt: new Date().toISOString(), consecutiveUseCount });
+}
+
+function commitDeferredRotation({ connection, nextCount, stickyLimit }) {
+  return withSelectionLock(async () => {
+    const latest = await getProviderConnectionById(connection.id);
+    if (!latest?.isActive) return false;
+    const latestCount = latest.consecutiveUseCount || 0;
+    const changed = latest.lastUsedAt !== connection.lastUsedAt || latestCount !== (connection.consecutiveUseCount || 0);
+    const count = changed ? (latestCount < stickyLimit ? latestCount + 1 : 1) : nextCount;
+    await recordRoundRobinUse(connection.id, count);
+    return true;
+  });
+}
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
 
@@ -28,6 +58,36 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  const providerId = resolveProviderId(provider);
+  const threshold = options?.keyAccess?.providerUsageLimits?.[providerId];
+  if (threshold == null) return selectWithCodexRecovery(provider, excludeConnectionIds, model, options);
+
+  const excluded = new Set(excludeConnectionIds instanceof Set ? excludeConnectionIds : excludeConnectionIds ? [excludeConnectionIds] : []);
+  const denials = [];
+  while (true) {
+    let rotation;
+    const credentials = await selectWithCodexRecovery(provider, excluded, model, {
+      ...options,
+      deferRotation: selection => { rotation = selection; },
+    });
+    if (!credentials || credentials.allRateLimited) {
+      return denials.length ? { providerQuotaError: providerQuotaResponse(providerId, denials) } : credentials;
+    }
+    let refreshed = credentials;
+    let denial;
+    try {
+      if (threshold !== 0) refreshed = await checkAndRefreshToken(providerId, credentials);
+      denial = await checkProviderUsage(providerId, model, threshold, refreshed, options.service);
+    } catch {
+      denial = { status: 503 };
+    }
+    if (denial) denials.push(denial);
+    else if (!rotation || await commitDeferredRotation(rotation)) return refreshed;
+    excluded.add(credentials.connectionId);
+  }
+}
+
+async function selectWithCodexRecovery(provider, excludeConnectionIds, model, options) {
   const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
   const providerId = resolveProviderId(provider);
   if (!credentials?.allRateLimited || providerId !== "codex") return credentials;
@@ -47,14 +107,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
   const requestedModel = options?.requestedModel || model;
-  // Acquire mutex to prevent race conditions
-  const currentMutex = selectionMutex;
-  let resolveMutex;
-  selectionMutex = new Promise(resolve => { resolveMutex = resolve; });
-
-  try {
-    await currentMutex;
-
+  return withSelectionLock(async () => {
     // Resolve alias to provider ID (e.g., "kc" -> "kilocode")
     const providerId = resolveProviderId(provider);
 
@@ -191,15 +244,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
       const current = byRecency[0];
       const currentCount = current?.consecutiveUseCount || 0;
+      let nextCount = 1;
 
       if (current && current.lastUsedAt && currentCount < stickyLimit) {
         // Stay with current account
         connection = current;
-        // Update lastUsedAt and increment count (await to ensure persistence)
-        await updateProviderConnection(connection.id, {
-          lastUsedAt: new Date().toISOString(),
-          consecutiveUseCount: (connection.consecutiveUseCount || 0) + 1
-        });
+        nextCount = currentCount + 1;
       } else {
         // Pick the least recently used (excluding current if possible)
         const sortedByOldest = [...availableConnections].sort((a, b) => {
@@ -210,13 +260,9 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         });
 
         connection = sortedByOldest[0];
-
-        // Update lastUsedAt and reset count to 1 (await to ensure persistence)
-        await updateProviderConnection(connection.id, {
-          lastUsedAt: new Date().toISOString(),
-          consecutiveUseCount: 1
-        });
       }
+      if (options?.deferRotation) options.deferRotation({ connection, nextCount, stickyLimit });
+      else await recordRoundRobinUse(connection.id, nextCount);
     } else {
       // Default: fill-first (already sorted by priority in getProviderConnections)
       connection = availableConnections[0];
@@ -255,9 +301,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       // Pass full connection for clearAccountError to read modelLock_* keys
       _connection: connection
     };
-  } finally {
-    if (resolveMutex) resolveMutex();
-  }
+  });
 }
 
 /**

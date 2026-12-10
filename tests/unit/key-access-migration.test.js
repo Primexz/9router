@@ -56,6 +56,7 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
 
     const keys = await db.getApiKeys();
     expect(keys.map(k => k.monthlyCostLimitUsd)).toEqual([null, null]);
+    expect(keys.map(k => [k.monthlyTokenLimit, k.providerUsageLimits])).toEqual([[null, null], [null, null]]);
     expect(keys.map((k) => [k.id, k.name, k.isActive, k.access])).toEqual([
       ["k1", "Default Key", true, { restricted: false, allow: [] }],
       ["k2", "paused", false, { restricted: false, allow: [] }],
@@ -121,6 +122,118 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     await expect(db.importDb(bad)).rejects.toThrow(/access/);
     // The failed import rolled back: the previous rows are still there.
     expect((await db.getApiKeys()).length).toBe(2);
+  });
+});
+
+describe("API key quota modes", () => {
+  it("previews unmetered Gemini embeddings and zero provider thresholds", async () => {
+    const { db } = await boot();
+    const preview = await import("@/app/api/keys/preview/route.js");
+    const inspect = async (target, fields) => (await preview.POST({ json: async () => ({ target, ...fields }) })).json();
+    const gemini = await inspect("gemini/gemini-embedding-001", { monthlyTokenLimit: 100 });
+    expect(gemini.eligible).toBe(false);
+    expect(gemini.targets[0].status).toBe("unmetered operation");
+
+    await db.createCombo({ name: "BlockedCombo", models: ["cx/gpt-5", "gh/gpt-4o"] });
+    await db.createCombo({ name: "MixedCombo", models: ["cx/gpt-5", "openai/gpt-4o"] });
+    const quota = { providerUsageLimits: { codex: 0, github: 0 } };
+    const blocked = await inspect("BlockedCombo", quota);
+    expect(blocked.eligible).toBe(false);
+    expect(blocked.targets.filter(row => row.status === "blocked by 0% provider threshold")).toHaveLength(2);
+    expect(blocked.targets.every(row => row.usageThreshold === undefined)).toBe(true);
+
+    const mixed = await inspect("MixedCombo", quota);
+    expect(mixed.eligible).toBe(true);
+    expect(mixed.targets).toContainEqual(expect.objectContaining({ target: "openai/gpt-4o", status: "eligible" }));
+  });
+
+  it("switches modes atomically and round-trips thresholds and model budgets", async () => {
+    const { db } = await boot();
+    const keys = await import("@/app/api/keys/route.js");
+    const single = await import("@/app/api/keys/[id]/route.js");
+    const preview = await import("@/app/api/keys/preview/route.js");
+    const payload = (body) => ({ json: async () => body });
+    const create = (fields) => keys.POST(payload({ name: "test", ...fields }));
+    for (const fields of [
+      { monthlyTokenLimit: 1.5 },
+      { monthlyTokenLimit: -1 },
+      { monthlyTokenLimit: "100" },
+      { monthlyTokenLimit: 100, monthlyCostLimitUsd: 1 },
+      { providerUsageLimits: {} },
+      { providerUsageLimits: { github: 101 } },
+      { providerUsageLimits: { codex: "50" } },
+      { providerUsageLimits: { openai: 50 } },
+    ]) expect((await create(fields)).status).toBe(400);
+
+    const { id } = await (await create({ monthlyTokenLimit: 500, modelBudgets: { "openai/gpt-4o": 3 } })).json();
+    const update = (fields) => single.PUT(payload(fields), { params: Promise.resolve({ id }) });
+    const providerUsageLimits = { codex: 50, github: 0 };
+    expect((await update({ providerUsageLimits })).status).toBe(400);
+    expect((await update({ providerUsageLimits, monthlyTokenLimit: null })).status).toBe(200);
+    expect((await update({ isActive: false })).status).toBe(200);
+    const backup = await db.exportDb();
+    await update({ providerUsageLimits: null, monthlyCostLimitUsd: 5 });
+    await db.importDb(backup);
+    expect(await db.getApiKeyById(id)).toMatchObject({
+      monthlyTokenLimit: null, monthlyCostLimitUsd: null, providerUsageLimits,
+      isActive: false, modelBudgets: { "openai/gpt-4o": 3 },
+    });
+    const previewUsage = (fields) => preview.POST(payload({ target: "cx/gpt-5", ...fields }));
+    expect(await (await previewUsage({ providerUsageLimits })).json()).toMatchObject({
+      eligible: true, targets: expect.arrayContaining([expect.objectContaining({ target: "codex/gpt-5", usageThreshold: 50 })]),
+    });
+    expect(await (await previewUsage({ monthlyTokenLimit: 0 })).json()).toMatchObject({
+      eligible: false, reason: "Monthly token limit reached.",
+    });
+  });
+
+  it("backfills and settles token usage once, restores it, and resets at UTC midnight", async () => {
+    const { db, adapter } = await boot();
+    const { runWithKeyQuota } = await import("@/sse/services/monthlyQuota.js");
+    const { key, id } = await db.createApiKey("Test tokens", "machine");
+    const usage = (timestamp, apiKey = key) => db.saveRequestUsage({
+      timestamp, apiKey, provider: "openai", model: "quota-test",
+      tokens: { prompt_tokens: 60, completion_tokens: 40, cached_tokens: 30, reasoning_tokens: 20 },
+    });
+    const monthStart = "2026-12-01T00:00:00.000Z";
+    const nextMonth = "2027-01-01T00:00:00.000Z";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-31T23:59:59.999Z"));
+      await usage("2026-11-30T23:59:59.999Z");
+      await usage(monthStart);
+      await usage(monthStart, "another-key");
+      const ctx = { apiKey: key, monthlyTokenLimit: 200 };
+      const current = await db.updateApiKey(id, { monthlyTokenLimit: 200 });
+      expect(current.monthlyTokenUsage).toEqual({ usedTokens: 100, resetsAt: nextMonth });
+
+      const dispatch = vi.fn(async () => new Response(new ReadableStream({
+        async cancel() {
+          await usage("2026-12-31T23:59:59.999Z");
+        },
+      }), { headers: { "Content-Type": "text/event-stream" } }));
+      const first = await runWithKeyQuota(ctx, dispatch);
+      expect(first.status).toBe(200);
+      expect((await runWithKeyQuota(ctx, dispatch)).status).toBe(429);
+      await first.body.cancel();
+      await usage("2026-12-31T23:59:59.999Z");
+      const blocked = await runWithKeyQuota(ctx, dispatch);
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get("retry-after")).toBe("Fri, 01 Jan 2027 00:00:00 GMT");
+      expect(dispatch).toHaveBeenCalledTimes(1);
+
+      const backup = await db.exportDb();
+      adapter.close();
+      process.env.DATA_DIR = path.join(tempDir, "restore");
+      const { db: restored } = await boot();
+      await restored.importDb(backup);
+      const readKey = () => restored.getApiKeyById(id, { includeUsage: true });
+      expect((await readKey()).monthlyTokenUsage.usedTokens).toBe(200);
+      vi.setSystemTime(new Date(nextMonth));
+      expect((await readKey()).monthlyTokenUsage.usedTokens).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

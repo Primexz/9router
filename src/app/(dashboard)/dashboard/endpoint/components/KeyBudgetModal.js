@@ -1,13 +1,28 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Button, Input, Modal, ModelSelectModal } from "@/shared/components";
+import { Button, Input, Modal, ModelSelectModal, Select } from "@/shared/components";
+import { PROVIDER_USAGE_LABELS, readKeyQuota } from "@/shared/utils/keyQuota.js";
 
 import KeyAccessControls from "./KeyAccessControls";
 
+const LIMIT_OPTIONS = [
+  { value: "none", label: "No key-wide limit" },
+  { value: "usd", label: "Monthly USD" },
+  { value: "tokens", label: "Monthly Tokens" },
+  { value: "provider", label: "Provider Usage" },
+];
+
 export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
   const [name, setName] = useState("");
-  const [limit, setLimit] = useState(apiKey.monthlyCostLimitUsd ?? "");
+  const [limitType, setLimitType] = useState(() => {
+    if (apiKey.monthlyCostLimitUsd != null) return "usd";
+    if (apiKey.monthlyTokenLimit != null) return "tokens";
+    return apiKey.providerUsageLimits ? "provider" : "none";
+  });
+  const [usdLimit, setUsdLimit] = useState(apiKey.monthlyCostLimitUsd ?? "");
+  const [tokenLimit, setTokenLimit] = useState(apiKey.monthlyTokenLimit ?? "");
+  const [providerLimits, setProviderLimits] = useState(apiKey.providerUsageLimits ?? {});
   const [mode, setMode] = useState(!apiKey.access?.restricted ? "all" : apiKey.access.block ? "block" : "allow");
   const [entries, setEntries] = useState(apiKey.access?.block ?? apiKey.access?.allow ?? []);
   const [budgets, setBudgets] = useState(() => Object.entries(apiKey.modelBudgets || {}).map(([model, usd]) => ({ model, usd: String(usd) })));
@@ -27,10 +42,19 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
       modelBudgets[id] = Number(usd);
     }
     const access = mode === "all" ? { restricted: false } : { restricted: true, [mode]: entries };
-    return { access, modelBudgets, monthlyCostLimitUsd: limit === "" ? null : Number(limit) };
+    if (limitType === "usd" && usdLimit === "") throw new Error("Enter a monthly USD amount.");
+    if (limitType === "tokens" && tokenLimit === "") throw new Error("Enter a monthly token amount.");
+    const quota = readKeyQuota({
+      monthlyCostLimitUsd: limitType === "usd" ? Number(usdLimit) : null,
+      monthlyTokenLimit: limitType === "tokens" ? Number(tokenLimit) : null,
+      providerUsageLimits: limitType === "provider" ? Object.fromEntries(
+        Object.entries(providerLimits).filter(([, value]) => value !== "").map(([provider, value]) => [provider, Number(value)])
+      ) : null,
+    });
+    return { access, modelBudgets, ...quota };
   }
 
-  const revision = JSON.stringify([mode, entries, limit, budgets, target]);
+  const revision = JSON.stringify([mode, entries, limitType, usdLimit, tokenLimit, providerLimits, budgets, target]);
   async function checkPreview() {
     const sequence = ++previewRequest.current;
     setChecking(true);
@@ -115,11 +139,33 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
         {!editing && (
           <Input id="key-name" label="Key Name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Production Key" />
         )}
-        <Input
-          id="key-monthly-limit" label="Monthly API Cost limit (USD)" type="number" min="0" step="any"
-          value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="Unlimited"
-          hint="Leave blank to use only account limits. The allowance resets on the first of each month at 00:00 UTC."
-        />
+        <Select label="Key-wide limit" aria-label="Key-wide limit" options={LIMIT_OPTIONS}
+          value={limitType} onChange={event => setLimitType(event.target.value)} />
+        {limitType === "usd" && (
+          <Input id="key-monthly-usd" label="Monthly limit (USD)" type="number" min="0" step="any" required
+            value={usdLimit} onChange={event => setUsdLimit(event.target.value)}
+            hint="Resets on the first of each month at 00:00 UTC." />
+        )}
+        {limitType === "tokens" && (
+          <Input id="key-monthly-tokens" label="Monthly limit (tokens)" type="number" min="0" step="1" required
+            value={tokenLimit} onChange={event => setTokenLimit(event.target.value)}
+            hint="Counts input and output tokens. Resets on the first of each month at 00:00 UTC." />
+        )}
+        {limitType === "provider" && (
+          <fieldset className="flex flex-col gap-2">
+            <legend className="mb-1 text-sm font-medium">Account usage thresholds</legend>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {Object.entries(PROVIDER_USAGE_LABELS).map(([provider, label]) => (
+                <Input key={provider} id={`key-provider-${provider}`} label={`${label} (%)`} type="number" min="0" max="100" step="any"
+                  value={providerLimits[provider] ?? ""} placeholder="No threshold"
+                  onChange={event => setProviderLimits(values => ({ ...values, [provider]: event.target.value }))} />
+              ))}
+            </div>
+            <p className="text-xs text-text-muted">
+              A threshold counts all activity on each connected account. Codex checks its 5-hour and weekly windows.
+            </p>
+          </fieldset>
+        )}
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-1 text-sm font-medium">Monthly model budgets (USD)</legend>
           {budgets.map(({ model, usd }, i) => (
@@ -146,8 +192,11 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
           {preview?.revision === revision && (
             <div role="status" className="text-sm">
               <p>{preview.error || preview.reason || (preview.eligible ? "Eligible targets" : "No eligible targets")}</p>
-              {!preview.reason && preview.targets?.map(({ path, target: id, status, via }, i) => (
-                <p key={i} className="break-all text-xs text-text-muted">{via && `(${via}) `}{path.join(" / ")}{path.at(-1) !== id && ` → ${id}`} · {status}</p>
+              {!preview.reason && preview.targets?.map(({ path, target: id, status, via, usageThreshold }, i) => (
+                <p key={i} className="break-all text-xs text-text-muted">
+                  {via && `(${via}) `}{path.join(" / ")}{path.at(-1) !== id && ` → ${id}`} · {status}
+                  {usageThreshold != null && ` · ${usageThreshold}% threshold checked at dispatch`}
+                </p>
               ))}
             </div>
           )}

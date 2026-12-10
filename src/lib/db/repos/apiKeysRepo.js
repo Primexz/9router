@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
+import { readKeyQuota } from "@/shared/utils/keyQuota.js";
 
 function rowToKey(row) {
   if (!row) return null;
@@ -13,6 +14,8 @@ function rowToKey(row) {
     isActive: row.isActive === 1 || row.isActive === true,
     createdAt: row.createdAt,
     monthlyCostLimitUsd: row.monthlyCostLimitUsd ?? null,
+    monthlyTokenLimit: row.monthlyTokenLimit ?? null,
+    providerUsageLimits: JSON.parse(row.providerUsageLimits ?? "null"),
     modelBudgets: JSON.parse(row.modelBudgets ?? "{}"),
     access: keyAccessFromColumns(row.accessRestricted, row.accessAllow, row.accessBlock),
   };
@@ -44,6 +47,27 @@ export function readMonthlyUsage(db, key, now = new Date()) {
 
 export async function getMonthlyKeyUsage(key) {
   return readMonthlyUsage(await getAdapter(), key);
+}
+
+export function readMonthlyTokenUsage(db, key, now = new Date()) {
+  const { start, resetsAt, period } = monthWindow(now);
+  const lookup = "SELECT usedTokens FROM keyMonthlyTokens WHERE apiKey = ? AND month = ?";
+  let total = db.get(lookup, [key, period]);
+  if (!total) {
+    // History and subsequent increments share the same transaction in the usage writer.
+    db.run(
+      `INSERT OR IGNORE INTO keyMonthlyTokens(apiKey, month, usedTokens)
+       SELECT ?, ?, COALESCE(SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)), 0)
+       FROM usageHistory WHERE apiKey = ? AND timestamp >= ? AND timestamp < ?`,
+      [key, period, key, start, resetsAt]
+    );
+    total = db.get(lookup, [key, period]);
+  }
+  return { usedTokens: total.usedTokens, resetsAt };
+}
+
+export async function getMonthlyTokenUsage(key) {
+  return readMonthlyTokenUsage(await getAdapter(), key);
 }
 
 // The empty model ID marks a month whose pre-upgrade history has been counted.
@@ -78,6 +102,7 @@ function keyWithUsage(db, row, includeUsage) {
   if (includeUsage && key?.monthlyCostLimitUsd != null) {
     key.monthlyUsage = readMonthlyUsage(db, key.key);
   }
+  if (includeUsage && key?.monthlyTokenLimit != null) key.monthlyTokenUsage = readMonthlyTokenUsage(db, key.key);
   if (includeUsage && key && Object.keys(key.modelBudgets).length) key.modelUsage = readMonthlyModelUsage(db, key.key);
   return key;
 }
@@ -102,26 +127,27 @@ export async function getApiKeyByKey(key) {
   return rowToKey(row);
 }
 
-export async function createApiKey(name, machineId, monthlyCostLimitUsd = null, access = KEY_ACCESS_UNRESTRICTED, modelBudgets = {}) {
+export async function createApiKey(name, machineId, monthlyCostLimitUsd = null, access = KEY_ACCESS_UNRESTRICTED, modelBudgets = {}, keyQuota = {}) {
   if (!machineId) throw new Error("machineId is required");
   const db = await getAdapter();
   const { generateApiKeyWithMachine } = await import("@/shared/utils/apiKey");
   const result = generateApiKeyWithMachine(machineId);
+  const quota = readKeyQuota({ monthlyCostLimitUsd, ...keyQuota });
   const apiKey = {
     id: uuidv4(),
     name,
     key: result.key,
     machineId,
     modelBudgets,
-    monthlyCostLimitUsd,
+    ...quota,
     isActive: true,
     createdAt: new Date().toISOString(),
     access,
   };
   const cols = keyAccessToColumns(access);
   db.run(
-    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, accessBlock, modelBudgets, monthlyCostLimitUsd) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(modelBudgets), monthlyCostLimitUsd]
+    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, accessBlock, modelBudgets, monthlyCostLimitUsd, monthlyTokenLimit, providerUsageLimits) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(modelBudgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits)]
   );
   return apiKey;
 }
@@ -133,10 +159,11 @@ export async function updateApiKey(id, data) {
     const row = db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]);
     if (!row) return;
     const merged = { ...rowToKey(row), ...data };
+    const quota = readKeyQuota(merged);
     const cols = keyAccessToColumns(merged.access);
     db.run(
-      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ?, accessBlock = ?, modelBudgets = ?, monthlyCostLimitUsd = ? WHERE id = ?`,
-      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(merged.modelBudgets), merged.monthlyCostLimitUsd, id]
+      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ?, accessBlock = ?, modelBudgets = ?, monthlyCostLimitUsd = ?, monthlyTokenLimit = ?, providerUsageLimits = ? WHERE id = ?`,
+      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(merged.modelBudgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits), id]
     );
     result = keyWithUsage(db, db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]), true);
   });

@@ -1,12 +1,12 @@
 // Public API barrel — all DB functions
-import { readMonthlyUsage, readMonthlyModelUsage, initializeModelSpend } from "./repos/apiKeysRepo.js";
+import { getApiKeys, readMonthlyUsage, readMonthlyTokenUsage, readMonthlyModelUsage, initializeModelSpend } from "./repos/apiKeysRepo.js";
 import { getAdapter } from "./driver.js";
 import { stringifyJson, parseJson } from "./helpers/jsonCol.js";
-import { keyAccessFromColumns, keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
+import { keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
 
 import { validateModelBudgets } from "@/shared/utils/modelBudgets.js";
-import { isValidMonthlyCostLimit, MONTHLY_COST_LIMIT_ERROR } from "@/shared/utils/monthlyCostLimit.js";
+import { readKeyQuota } from "@/shared/utils/keyQuota.js";
 
 // Settings
 export {
@@ -83,7 +83,12 @@ export async function exportDb() {
     providerConnections: db.all(`SELECT * FROM providerConnections`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, provider: r.provider, authType: r.authType, name: r.name, email: r.email, priority: r.priority, isActive: r.isActive === 1, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     providerNodes: db.all(`SELECT * FROM providerNodes`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, type: r.type, name: r.name, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     proxyPools: db.all(`SELECT * FROM proxyPools`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, isActive: r.isActive === 1, testStatus: r.testStatus, createdAt: r.createdAt, updatedAt: r.updatedAt })),
-    apiKeys: db.all(`SELECT * FROM apiKeys`).map((r) => ({ id: r.id, key: r.key, name: r.name, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt, monthlyCostLimitUsd: r.monthlyCostLimitUsd, monthlyUsage: readMonthlyUsage(db, r.key), modelBudgets: JSON.parse(r.modelBudgets ?? "{}"), modelUsage: readMonthlyModelUsage(db, r.key), access: keyAccessFromColumns(r.accessRestricted, r.accessAllow, r.accessBlock) })),
+    apiKeys: (await getApiKeys()).map(key => ({
+      ...key,
+      monthlyUsage: readMonthlyUsage(db, key.key),
+      monthlyTokenUsage: readMonthlyTokenUsage(db, key.key),
+      modelUsage: readMonthlyModelUsage(db, key.key),
+    })),
     combos: db.all(`SELECT * FROM combos`).map((r) => ({ id: r.id, name: r.name, kind: r.kind, models: parseJson(r.models, []), createdAt: r.createdAt, updatedAt: r.updatedAt })),
     modelAliases: {},
     customModels: [],
@@ -150,8 +155,7 @@ export async function importDb(payload) {
         if (!checked.ok) throw new Error(`apiKeys ${k.id}: ${checked.error}`);
         access = checked.value;
       }
-      const limit = k.monthlyCostLimitUsd ?? null;
-      if (!isValidMonthlyCostLimit(limit)) throw new Error(MONTHLY_COST_LIMIT_ERROR);
+      const quota = readKeyQuota(k);
       const budgets = k.modelBudgets === undefined ? {} : k.modelBudgets;
       const budgetError = validateModelBudgets(budgets);
       if (budgetError || Object.keys(budgets).some(id => !id.includes("/") || id !== id.toLowerCase())) {
@@ -159,8 +163,8 @@ export async function importDb(payload) {
       }
       const cols = keyAccessToColumns(access);
       db.run(
-        `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, accessBlock, modelBudgets, monthlyCostLimitUsd) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [k.id, k.key, k.name || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(), cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(budgets), limit]
+        `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, accessBlock, modelBudgets, monthlyCostLimitUsd, monthlyTokenLimit, providerUsageLimits) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [k.id, k.key, k.name || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(), cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(budgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits)]
       );
       if (k.modelUsage != null) {
         const { spend, resetsAt } = k.modelUsage;
@@ -189,6 +193,18 @@ export async function importDb(payload) {
         if (resetsAt === local.resetsAt) {
           db.run("UPDATE keyMonthlySpend SET spentUsd = MAX(spentUsd, ?) WHERE apiKey = ? AND month = ?",
             [spentUsd, k.key, now.toISOString().slice(0, 7)]);
+        }
+      }
+      if (k.monthlyTokenUsage != null) {
+        const { usedTokens, resetsAt } = k.monthlyTokenUsage;
+        if (!Number.isSafeInteger(usedTokens) || usedTokens < 0 || !/^\d{4}-\d{2}-01T00:00:00\.000Z$/.test(resetsAt)) {
+          throw new Error("Invalid monthly token usage");
+        }
+        const now = new Date();
+        const local = readMonthlyTokenUsage(db, k.key, now);
+        if (resetsAt === local.resetsAt) {
+          db.run("UPDATE keyMonthlyTokens SET usedTokens = MAX(usedTokens, ?) WHERE apiKey = ? AND month = ?",
+            [usedTokens, k.key, now.toISOString().slice(0, 7)]);
         }
       }
     }

@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   getProviderCredentials: vi.fn(),
   handleChatCore: vi.fn(),
   getMonthlyKeyUsage: vi.fn(),
+  getMonthlyTokenUsage: vi.fn(),
 }));
 
 vi.mock("@/lib/localDb", () => ({
@@ -27,7 +28,11 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => fx.combos }));
-vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async (k) => fx.keys[k] || null, getMonthlyKeyUsage: mocks.getMonthlyKeyUsage }));
+vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({
+  getApiKeyByKey: async (k) => fx.keys[k] || null,
+  getMonthlyKeyUsage: mocks.getMonthlyKeyUsage,
+  getMonthlyTokenUsage: mocks.getMonthlyTokenUsage,
+}));
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => ({ run: () => ({ changes: 1 }) }) }));
 vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: vi.fn() }));
 vi.mock("@/sse/services/auth.js", () => ({
@@ -91,6 +96,7 @@ beforeEach(() => {
     },
   };
   mocks.getMonthlyKeyUsage.mockResolvedValue({ spentUsd: 1, resetsAt: "2027-01-01T00:00:00.000Z" });
+  mocks.getMonthlyTokenUsage.mockResolvedValue({ usedTokens: 100, resetsAt: "2027-01-01T00:00:00.000Z" });
   mocks.getProviderCredentials.mockResolvedValue(null);
   // model-a always fails upstream (500), so a combo of [model-a, model-b] only
   // succeeds by failing over to model-b.
@@ -225,6 +231,17 @@ const handlers = [
 ];
 
 describe.each(handlers)("%s handler is wired", (_name, call, allowed, denied) => {
+  it("applies the token limit and rejects inherently unmetered operations below the limit", async () => {
+    fx.keys["sk-media"].monthlyTokenLimit = 100;
+    expect((await call(allowed, "sk-media")).status).toBe(429);
+    if (!["embeddings", "systemone"].includes(_name)) {
+      fx.keys["sk-media"].monthlyTokenLimit = 200;
+      const response = await call(allowed, "sk-media");
+      expect(response.status).toBe(403);
+      expect((await response.json()).error.message).toMatch(/token meter/);
+    }
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  });
   it("rejects an exhausted key before provider selection", async () => {
     fx.keys["sk-media"].monthlyCostLimitUsd = 1;
     const r = await call(allowed, "sk-media");
@@ -257,6 +274,44 @@ describe.each(handlers)("%s handler is wired", (_name, call, allowed, denied) =>
   it("denies everything for the empty-list key", async () => {
     expect((await call(allowed, "sk-empty")).status).toBe(403);
   });
+});
+
+it("filters unmetered image combo targets for token-limited keys", async () => {
+  fx.keys["sk-open"].monthlyTokenLimit = 200;
+  fx.combos.push({ id: "image", name: "MixedImages", kind: "image", models: ["openai/dall-e-3", "cx/gpt-image-2"] });
+  try {
+    await handleImageGeneration(post("/v1/images/generations", { model: "MixedImages", prompt: "x" }, "sk-open"));
+    expect(mocks.getProviderCredentials.mock.calls.map(([provider]) => provider)).toEqual(["codex"]);
+  } finally {
+    fx.combos.pop();
+  }
+});
+
+it("blocks native Gemini embeddings before dispatch for token-limited keys", async () => {
+  const request = () => post("/v1/embeddings", { model: "gemini/gemini-embedding-001", input: "text" }, "sk-open");
+  fx.keys["sk-open"].monthlyTokenLimit = 200;
+  const blocked = await handleEmbeddings(request());
+  expect(blocked.status).toBe(403);
+  expect((await blocked.json()).error.message).toMatch(/token meter/);
+  expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  fx.keys["sk-open"].monthlyTokenLimit = null;
+  await handleEmbeddings(request());
+  expect(mocks.getProviderCredentials).toHaveBeenCalledWith("gemini", expect.any(Set), "gemini-embedding-001", expect.anything());
+});
+
+it("checks provider thresholds for Codex image and transcription and Copilot embeddings", async () => {
+  fx.keys["sk-open"].providerUsageLimits = { codex: 50, github: 60 };
+  mocks.getProviderCredentials.mockImplementation(async (provider, _, model, { keyAccess, service }) => {
+    expect(keyAccess.providerUsageLimits[provider]).toBe(provider === "codex" ? 50 : 60);
+    if (model === "gpt-image-2") expect(service).toBe("image");
+    return { providerQuotaError: new Response(null, { status: 429 }) };
+  });
+  for (const [kind, model] of [
+    ["image", "cx/gpt-image-2"], ["stt", "cx/transcribe"], ["embeddings", "gh/text-embedding-3-small"],
+  ]) {
+    const [, call] = handlers.find(([name]) => name === kind);
+    expect((await call(model, "sk-open")).status).toBe(429);
+  }
 });
 
 describe("video: a body without a readable model is denied for restricted keys", () => {

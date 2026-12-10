@@ -4,6 +4,7 @@ import { nowSec } from "./_base.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { CODEX_CLI_VERSION } from "../../config/appConstants.js";
+import { decodeOpenAIAuthClaims, resolveCodexImageAccountId } from "../../shared/codexAccount.js";
 
 const CODEX_RESPONSES_URL = PROVIDERS["codex"].baseUrl;
 // Codex OAuth image generation uses the native Images endpoint. The Responses
@@ -31,23 +32,6 @@ const CODEX_TOOL_IMAGE_MODELS = new Set([
   "gpt-image-2.6-flare",
   "gpt-image-2.6-sunburst",
 ]);
-
-function decodeOpenAIAuthClaims(token) {
-  try {
-    const parts = String(token || "").split(".");
-    if (parts.length !== 3) return null;
-    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const pad = (4 - (b64.length % 4)) % 4;
-    const payload = JSON.parse(Buffer.from(b64 + "=".repeat(pad), "base64").toString("utf8"));
-    return payload?.["https://api.openai.com/auth"] || null;
-  } catch {
-    return null;
-  }
-}
-
-function decodeAccountId(idToken) {
-  return decodeOpenAIAuthClaims(idToken)?.chatgpt_account_id || null;
-}
 
 // Token claims first: the stored chatgptPlanType is only set at OAuth/import time and goes stale on plan changes.
 function resolveChatgptPlanType(creds) {
@@ -348,7 +332,7 @@ export default {
     return CODEX_RESPONSES_URL;
   },
   buildHeaders: (creds, requestBody) => {
-    const accountId = creds?.providerSpecificData?.chatgptAccountId || decodeAccountId(creds?.idToken);
+    const accountId = resolveCodexImageAccountId(creds);
     return {
       "accept": requestBody?.prompt && !requestBody?.input
         ? "application/json"

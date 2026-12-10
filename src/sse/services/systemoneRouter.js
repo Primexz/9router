@@ -60,10 +60,10 @@ export async function resolveSmartChoice({
 
     const { provider, model } = modelInfo;
     if (keyAccess?.policy?.block && !await permitsResolvedModel(keyAccess, provider, model)) return null;
-    // The internal classifier has no key-attributed cost meter.
-    if (hasModelBudget(keyAccess, provider, model)) return null;
-    const credentials = await getProviderCredentials(provider, new Set(), model);
-    if (!credentials || credentials.allRateLimited) {
+    // The internal classifier has no key-attributed usage meter.
+    if (keyAccess?.monthlyTokenLimit != null || hasModelBudget(keyAccess, provider, model)) return null;
+    const credentials = await getProviderCredentials(provider, null, model, { keyAccess });
+    if (!credentials || credentials.allRateLimited || credentials.providerQuotaError) {
       log?.warn?.("COMBO", `smart-router: no credentials available for router provider "${provider}"`);
       return null;
     }

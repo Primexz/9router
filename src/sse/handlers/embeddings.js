@@ -1,4 +1,5 @@
-import { runWithKeyQuota } from "@/sse/services/monthlyQuota.js";
+import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
+import { hasTokenMeter } from "../services/modelBudgets.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -89,10 +90,13 @@ export async function handleEmbeddings(request) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
-  return runWithKeyQuota(keyAccess, () => dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url }), { resolvedModel: { provider, model } });
+  if (keyAccess?.monthlyTokenLimit != null && !hasTokenMeter("embedding", provider)) {
+    return unmeteredOperation("Embeddings", keyAccess);
+  }
+  return runWithKeyQuota(keyAccess, () => dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url, keyAccess }), { resolvedModel: { provider, model } });
 }
 
-async function dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url }) {
+async function dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url, keyAccess }) {
   if (modelStr !== `${provider}/${model}`) {
     log.info("ROUTING", `${modelStr} → ${provider}/${model}`);
   } else {
@@ -105,7 +109,8 @@ async function dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
