@@ -3,14 +3,20 @@
 import { useRef, useState } from "react";
 import { Button, Input, Modal, ModelSelectModal, Select } from "@/shared/components";
 import { PROVIDER_USAGE_LABELS, PROVIDER_USAGE_OPTIONS, readKeyQuota } from "@/shared/utils/keyQuota.js";
+import { getQuotaWindowInterval, QUOTA_WINDOW_UNITS } from "@/shared/utils/quotaWindow.js";
 
 import KeyAccessControls from "./KeyAccessControls";
 
 const LIMIT_OPTIONS = [
   { value: "none", label: "No key-wide limit" },
-  { value: "usd", label: "Monthly USD" },
-  { value: "tokens", label: "Monthly Tokens" },
+  { value: "usd", label: "USD limit" },
+  { value: "tokens", label: "Token limit" },
   { value: "provider", label: "Provider Usage" },
+];
+
+const QUOTA_PERIOD_OPTIONS = [
+  { value: "monthly", label: "Calendar month" },
+  { value: "custom", label: "Custom interval" },
 ];
 
 export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
@@ -22,6 +28,12 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
   });
   const [usdLimit, setUsdLimit] = useState(apiKey.monthlyCostLimitUsd ?? "");
   const [tokenLimit, setTokenLimit] = useState(apiKey.monthlyTokenLimit ?? "");
+  const [quotaPeriod, setQuotaPeriod] = useState(apiKey.quotaWindowHours == null ? "monthly" : "custom");
+  const [quotaInterval, setQuotaInterval] = useState(() => {
+    if (apiKey.quotaWindowHours == null) return { amount: "", unit: "hours" };
+    const { unit, amount } = getQuotaWindowInterval(apiKey.quotaWindowHours);
+    return { amount, unit: unit.value };
+  });
   const [providerLimits, setProviderLimits] = useState(apiKey.providerUsageLimits ?? {});
   const [mode, setMode] = useState(!apiKey.access?.restricted ? "all" : apiKey.access.block ? "block" : "allow");
   const [entries, setEntries] = useState(apiKey.access?.block ?? apiKey.access?.allow ?? []);
@@ -30,6 +42,7 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
   const [preview, setPreview] = useState(null);
   const [checking, setChecking] = useState(false);
   const previewRequest = useRef(0);
+  const hasLocalLimit = limitType === "usd" || limitType === "tokens";
 
   function draft() {
     const modelBudgets = Object.create(null);
@@ -42,10 +55,16 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
       modelBudgets[id] = Number(usd);
     }
     const access = mode === "all" ? { restricted: false } : { restricted: true, [mode]: entries };
-    if (limitType === "usd" && usdLimit === "") throw new Error("Enter a monthly USD amount.");
-    if (limitType === "tokens" && tokenLimit === "") throw new Error("Enter a monthly token amount.");
+    if (limitType === "usd" && usdLimit === "") throw new Error("Enter a USD amount.");
+    if (limitType === "tokens" && tokenLimit === "") throw new Error("Enter a token amount.");
     if (limitType === "provider" && Object.values(providerLimits).some(value => value === "")) {
       throw new Error("Enter a percentage for every selected provider.");
+    }
+    let quotaWindowHours = null;
+    if (hasLocalLimit && quotaPeriod === "custom") {
+      const amount = Number(quotaInterval.amount);
+      if (!Number.isSafeInteger(amount) || amount < 1) throw new Error("Enter a whole number greater than zero for the reset interval.");
+      quotaWindowHours = amount * QUOTA_WINDOW_UNITS.find(unit => unit.value === quotaInterval.unit).hours;
     }
     const quota = readKeyQuota({
       monthlyCostLimitUsd: limitType === "usd" ? Number(usdLimit) : null,
@@ -53,11 +72,12 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
       providerUsageLimits: limitType === "provider" ? Object.fromEntries(
         Object.entries(providerLimits).map(([provider, value]) => [provider, Number(value)])
       ) : null,
+      quotaWindowHours,
     });
     return { access, modelBudgets, ...quota };
   }
 
-  const revision = JSON.stringify([mode, entries, limitType, usdLimit, tokenLimit, providerLimits, budgets, target]);
+  const revision = JSON.stringify([mode, entries, limitType, usdLimit, tokenLimit, quotaPeriod, quotaInterval, providerLimits, budgets, target]);
   async function checkPreview() {
     const sequence = ++previewRequest.current;
     setChecking(true);
@@ -146,14 +166,26 @@ export default function KeyBudgetModal({ apiKey, onClose, onSaved }) {
         <Select label="Key-wide limit" aria-label="Key-wide limit" options={LIMIT_OPTIONS}
           value={limitType} onChange={event => setLimitType(event.target.value)} />
         {limitType === "usd" && (
-          <Input id="key-monthly-usd" label="Monthly limit (USD)" type="number" min="0" step="any" required
-            value={usdLimit} onChange={event => setUsdLimit(event.target.value)}
-            hint="Resets on the first of each month at 00:00 UTC." />
+          <Input id="key-monthly-usd" label="Limit (USD)" type="number" min="0" step="any" required
+            value={usdLimit} onChange={event => setUsdLimit(event.target.value)} />
         )}
         {limitType === "tokens" && (
-          <Input id="key-monthly-tokens" label="Monthly limit (tokens)" type="number" min="0" step="1" required
+          <Input id="key-monthly-tokens" label="Limit (tokens)" type="number" min="0" step="1" required
             value={tokenLimit} onChange={event => setTokenLimit(event.target.value)}
-            hint="Counts input and output tokens. Resets on the first of each month at 00:00 UTC." />
+            hint="Counts input and output tokens." />
+        )}
+        {hasLocalLimit && (
+          <Select label="Quota period" aria-label="Quota period" options={QUOTA_PERIOD_OPTIONS}
+            value={quotaPeriod} onChange={event => setQuotaPeriod(event.target.value)}
+            hint={quotaPeriod === "monthly" ? "Resets on the first of each month at 00:00 UTC." : "A new interval starts when you save."} />
+        )}
+        {hasLocalLimit && quotaPeriod === "custom" && (
+          <div className="grid grid-cols-2 gap-2">
+            <Input id="key-quota-interval" label="Reset every" type="number" min="1" step="1" required
+              value={quotaInterval.amount} onChange={event => setQuotaInterval({ ...quotaInterval, amount: event.target.value })} />
+            <Select label="Time unit" aria-label="Time unit" options={QUOTA_WINDOW_UNITS}
+              value={quotaInterval.unit} onChange={event => setQuotaInterval({ ...quotaInterval, unit: event.target.value })} />
+          </div>
         )}
         {limitType === "provider" && (
           <fieldset className="flex flex-col gap-2">

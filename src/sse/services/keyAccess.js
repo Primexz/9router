@@ -50,6 +50,8 @@ export async function getKeyAccessContext(request) {
     monthlyCostLimitUsd: record.monthlyCostLimitUsd,
     monthlyTokenLimit: record.monthlyTokenLimit,
     providerUsageLimits: record.providerUsageLimits,
+    quotaWindowHours: record.quotaWindowHours,
+    quotaWindowStartedAt: record.quotaWindowStartedAt,
     _sets: null,
   };
 }

@@ -30,6 +30,7 @@ export async function POST(request) {
   const ctx = {
     apiKey: key?.key,
     ...quota,
+    quotaWindowStartedAt: quota.quotaWindowHours === key?.quotaWindowHours ? key.quotaWindowStartedAt : null,
     policy: access.value.restricted ? access.value : null,
     modelBudgets: Object.keys(budgets).length ? budgets : null,
   };

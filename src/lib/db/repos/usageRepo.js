@@ -304,6 +304,12 @@ export async function saveRequestUsage(entry) {
           Number(promptTokens) + Number(completionTokens), entry.apiKey, entry.timestamp.slice(0, 7),
         ]);
       }
+      if (entry.apiKey && (entry.cost || promptTokens || completionTokens)) {
+        db.run(`UPDATE keyWindowUsage SET spentUsd = spentUsd + ?, usedTokens = usedTokens + ?
+          WHERE apiKey = ? AND startsAt <= ? AND resetsAt > ?`, [
+          entry.cost || 0, Number(promptTokens) + Number(completionTokens), entry.apiKey, entry.timestamp, entry.timestamp,
+        ]);
+      }
 
       const dateKey = getLocalDateKey(entry.timestamp);
       const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);

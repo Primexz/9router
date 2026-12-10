@@ -45,6 +45,7 @@ export async function POST(request) {
       id: apiKey.id,
       machineId: apiKey.machineId,
       ...quota,
+      quotaWindowStartedAt: apiKey.quotaWindowStartedAt,
       access: apiKey.access,
       modelBudgets: apiKey.modelBudgets,
     }, { status: 201 });

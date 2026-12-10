@@ -126,6 +126,99 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
 });
 
 describe("API key quota modes", () => {
+  it("uses a repeating token interval from its first save and keeps the anchor when editing the amount", async () => {
+    const { db } = await boot();
+    const { getKeyAccessContext, enforceKeyAccess } = await import("@/sse/services/keyAccess.js");
+    const { key, id } = await db.createApiKey("Custom tokens", "machine");
+    const gate = async () => {
+      const request = new Request("http://localhost/v1/chat/completions", { headers: { Authorization: `Bearer ${key}` } });
+      return enforceKeyAccess(await getKeyAccessContext(request), "openai/gpt-4o");
+    };
+    const usage = timestamp => db.saveRequestUsage({
+      timestamp, apiKey: key, provider: "openai", model: "gpt-4o", tokens: { prompt_tokens: 60, completion_tokens: 40 },
+    });
+    const startsAt = "2026-12-31T23:15:00.000Z";
+    const resetsAt = "2027-01-01T04:15:00.000Z";
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(startsAt));
+      await usage("2026-12-31T23:14:59.999Z");
+      const saved = await db.updateApiKey(id, { monthlyTokenLimit: 100, quotaWindowHours: 5 });
+      expect(saved.quotaWindowStartedAt).toBe(startsAt);
+      expect(saved.quotaWindowUsage).toMatchObject({ startsAt, resetsAt, usedTokens: 0 });
+      expect(await gate()).toBeNull();
+      await usage(startsAt);
+      await usage(startsAt);
+
+      vi.setSystemTime(new Date("2027-01-01T04:14:59.999Z"));
+      const blocked = await gate();
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get("Retry-After")).toBe("Fri, 01 Jan 2027 04:15:00 GMT");
+      expect(await db.updateApiKey(id, { monthlyTokenLimit: 200 })).toMatchObject({
+        quotaWindowStartedAt: startsAt, quotaWindowUsage: { usedTokens: 100, resetsAt },
+      });
+
+      vi.setSystemTime(new Date(resetsAt));
+      await usage(resetsAt);
+      expect(await gate()).toBeNull();
+      expect((await db.getApiKeyById(id, { includeUsage: true })).quotaWindowUsage).toMatchObject({
+        startsAt: resetsAt, resetsAt: "2027-01-01T09:15:00.000Z", usedTokens: 100,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("round-trips an active USD interval and starts a fresh window when the interval changes", async () => {
+    const { db, adapter } = await boot();
+    const keys = await import("@/app/api/keys/route.js");
+    const preview = await import("@/app/api/keys/preview/route.js");
+    const payload = (body) => ({ json: async () => body });
+    const create = (fields) => keys.POST(payload({ name: "Custom USD", ...fields }));
+    for (const quotaWindowHours of [0, -1, 1.5, "12", Number.MAX_SAFE_INTEGER]) {
+      expect((await create({ monthlyCostLimitUsd: 1, quotaWindowHours })).status).toBe(400);
+    }
+    expect((await create({ providerUsageLimits: { codex: 50 }, quotaWindowHours: 5 })).status).toBe(400);
+
+    const start = "2026-12-10T10:00:00.000Z";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(start));
+      const response = await create({ monthlyCostLimitUsd: 0.5, quotaWindowHours: 24 });
+      expect(response.status).toBe(201);
+      const { id, key, quotaWindowStartedAt } = await response.json();
+      expect(quotaWindowStartedAt).toBe(start);
+      await db.updatePricing({ openai: { "quota-test": { input: 1, output: 1 } } });
+      await db.saveRequestUsage({ apiKey: key, provider: "openai", model: "quota-test", tokens: { prompt_tokens: 500000 } });
+      const backup = await db.exportDb();
+
+      const lookAhead = async quotaWindowHours => (await preview.POST(payload({
+        target: "openai/quota-test", keyId: id, monthlyCostLimitUsd: 0.5, quotaWindowHours,
+      }))).json();
+      expect(await lookAhead(24)).toMatchObject({ eligible: false, reason: expect.stringContaining("2026-12-11T10:00:00.000Z") });
+      expect(await lookAhead(48)).toMatchObject({ eligible: true });
+
+      adapter.close();
+      process.env.DATA_DIR = path.join(tempDir, "restore");
+      const { db: restored } = await boot();
+      await restored.importDb(backup);
+      expect(await restored.getApiKeyById(id, { includeUsage: true })).toMatchObject({
+        quotaWindowHours: 24, quotaWindowStartedAt: start, quotaWindowUsage: { spentUsd: 0.5, usedTokens: 500000 },
+      });
+      vi.setSystemTime(new Date("2026-12-10T11:00:00.000Z"));
+      expect(await restored.updateApiKey(id, { quotaWindowHours: 48 })).toMatchObject({
+        quotaWindowStartedAt: "2026-12-10T11:00:00.000Z",
+        quotaWindowUsage: { spentUsd: 0, resetsAt: "2026-12-12T11:00:00.000Z" },
+      });
+      expect(await restored.updateApiKey(id, { monthlyCostLimitUsd: null })).toMatchObject({
+        quotaWindowHours: null, quotaWindowStartedAt: null,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("previews unmetered Gemini embeddings and zero provider thresholds", async () => {
     const { db } = await boot();
     const preview = await import("@/app/api/keys/preview/route.js");

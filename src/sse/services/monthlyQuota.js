@@ -1,22 +1,26 @@
 import { modelBudgetExceeded } from "./modelBudgets.js";
 import { randomUUID } from "node:crypto";
 import { getAdapter } from "@/lib/db/driver.js";
-import { getMonthlyKeyUsage, getMonthlyTokenUsage } from "@/lib/db/repos/apiKeysRepo.js";
+import { getMonthlyKeyUsage, getMonthlyTokenUsage, getQuotaWindowUsage } from "@/lib/db/repos/apiKeysRepo.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
 const LEASE_MS = 60_000;
 
 export async function checkMonthlyKeyQuota(ctx) {
-  const { apiKey, monthlyCostLimitUsd, monthlyTokenLimit } = ctx ?? {};
+  const { apiKey, monthlyCostLimitUsd, monthlyTokenLimit, quotaWindowHours, quotaWindowStartedAt } = ctx ?? {};
   const usingTokens = monthlyTokenLimit != null;
   const limit = usingTokens ? monthlyTokenLimit : monthlyCostLimitUsd;
   if (limit == null) return null;
-  const usage = apiKey
-    ? await (usingTokens ? getMonthlyTokenUsage(apiKey) : getMonthlyKeyUsage(apiKey))
-    : {};
+  let usage = {};
+  if (apiKey) {
+    if (quotaWindowHours == null) usage = await (usingTokens ? getMonthlyTokenUsage(apiKey) : getMonthlyKeyUsage(apiKey));
+    else if (quotaWindowStartedAt) usage = await getQuotaWindowUsage(apiKey, quotaWindowHours, quotaWindowStartedAt);
+  }
   const used = usingTokens ? usage.usedTokens : usage.spentUsd;
   if ((used ?? 0) < limit) return null;
-  const label = usingTokens ? "Monthly token limit" : "Monthly API Cost limit";
+  const label = usingTokens
+    ? (quotaWindowHours == null ? "Monthly token limit" : "Token limit")
+    : (quotaWindowHours == null ? "Monthly API Cost limit" : "API Cost limit");
   const { resetsAt } = usage;
   return { message: resetsAt ? `${label} reached. The allowance resets at ${resetsAt}.` : `${label} reached.`, resetsAt };
 }
@@ -31,7 +35,7 @@ export async function enforceMonthlyQuota(ctx) {
 
 export function unmeteredOperation(operation, ctx) {
   const meter = ctx?.monthlyTokenLimit != null ? "token" : "API Cost";
-  return errorResponse(403, `${operation} has no ${meter} meter and is unavailable for keys with a monthly limit.`);
+  return errorResponse(403, `${operation} has no ${meter} meter and is unavailable for keys with this limit.`);
 }
 
 export async function runWithKeyQuota(ctx, dispatch, { drainOnCancel = false, resolvedModel } = {}) {
@@ -48,7 +52,7 @@ export async function runWithKeyQuota(ctx, dispatch, { drainOnCancel = false, re
      WHERE keyQuotaLeases.expiresAt <= ?`, [key, owner, now + LEASE_MS, now]
   );
   if (!acquired.changes) {
-    return errorResponse(429, "Another request is using this key's monthly allowance. Retry after it completes.", { "Retry-After": "1" });
+    return errorResponse(429, "Another request is using this key's allowance. Retry after it completes.", { "Retry-After": "1" });
   }
   const heartbeat = setInterval(() => {
     db.run("UPDATE keyQuotaLeases SET expiresAt = ? WHERE apiKey = ? AND owner = ?", [Date.now() + LEASE_MS, key, owner]);

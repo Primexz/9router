@@ -3,6 +3,7 @@ import { getAdapter } from "../driver.js";
 import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
 import { readKeyQuota } from "@/shared/utils/keyQuota.js";
+import { getQuotaWindow } from "@/shared/utils/quotaWindow.js";
 
 function rowToKey(row) {
   if (!row) return null;
@@ -16,6 +17,8 @@ function rowToKey(row) {
     monthlyCostLimitUsd: row.monthlyCostLimitUsd ?? null,
     monthlyTokenLimit: row.monthlyTokenLimit ?? null,
     providerUsageLimits: JSON.parse(row.providerUsageLimits ?? "null"),
+    quotaWindowHours: row.quotaWindowHours ?? null,
+    quotaWindowStartedAt: row.quotaWindowStartedAt ?? null,
     modelBudgets: JSON.parse(row.modelBudgets ?? "{}"),
     access: keyAccessFromColumns(row.accessRestricted, row.accessAllow, row.accessBlock),
   };
@@ -70,6 +73,29 @@ export async function getMonthlyTokenUsage(key) {
   return readMonthlyTokenUsage(await getAdapter(), key);
 }
 
+export function readQuotaWindowUsage(db, key, hours, anchor, now = new Date()) {
+  const window = getQuotaWindow(hours, anchor, now);
+  const { startsAt, resetsAt } = window;
+  const params = [key, startsAt, resetsAt];
+  const lookup = "SELECT spentUsd, usedTokens FROM keyWindowUsage WHERE apiKey = ? AND startsAt = ? AND resetsAt = ?";
+  let total = db.get(lookup, params);
+  if (!total) {
+    // Earlier events come from history. Subsequent events update this row in the usage transaction.
+    db.run(
+      `INSERT OR IGNORE INTO keyWindowUsage(apiKey, startsAt, resetsAt, spentUsd, usedTokens)
+       SELECT ?, ?, ?, COALESCE(SUM(cost), 0), COALESCE(SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)), 0)
+       FROM usageHistory WHERE apiKey = ? AND timestamp >= ? AND timestamp < ?`,
+      [...params, ...params]
+    );
+    total = db.get(lookup, params);
+  }
+  return { ...window, ...total };
+}
+
+export async function getQuotaWindowUsage(key, hours, anchor) {
+  return readQuotaWindowUsage(await getAdapter(), key, hours, anchor);
+}
+
 // The empty model ID marks a month whose pre-upgrade history has been counted.
 // The caller holds a transaction when initializing or incrementing this ledger.
 export function initializeModelSpend(db, key, month) {
@@ -99,11 +125,15 @@ export async function getMonthlyModelUsage(key) {
 
 function keyWithUsage(db, row, includeUsage) {
   const key = rowToKey(row);
-  if (includeUsage && key?.monthlyCostLimitUsd != null) {
-    key.monthlyUsage = readMonthlyUsage(db, key.key);
+  if (includeUsage && key) {
+    if (key.quotaWindowHours != null) {
+      key.quotaWindowUsage = readQuotaWindowUsage(db, key.key, key.quotaWindowHours, key.quotaWindowStartedAt);
+    } else {
+      if (key.monthlyCostLimitUsd != null) key.monthlyUsage = readMonthlyUsage(db, key.key);
+      if (key.monthlyTokenLimit != null) key.monthlyTokenUsage = readMonthlyTokenUsage(db, key.key);
+    }
+    if (Object.keys(key.modelBudgets).length) key.modelUsage = readMonthlyModelUsage(db, key.key);
   }
-  if (includeUsage && key?.monthlyTokenLimit != null) key.monthlyTokenUsage = readMonthlyTokenUsage(db, key.key);
-  if (includeUsage && key && Object.keys(key.modelBudgets).length) key.modelUsage = readMonthlyModelUsage(db, key.key);
   return key;
 }
 
@@ -133,6 +163,7 @@ export async function createApiKey(name, machineId, monthlyCostLimitUsd = null, 
   const { generateApiKeyWithMachine } = await import("@/shared/utils/apiKey");
   const result = generateApiKeyWithMachine(machineId);
   const quota = readKeyQuota({ monthlyCostLimitUsd, ...keyQuota });
+  const createdAt = new Date().toISOString();
   const apiKey = {
     id: uuidv4(),
     name,
@@ -140,14 +171,15 @@ export async function createApiKey(name, machineId, monthlyCostLimitUsd = null, 
     machineId,
     modelBudgets,
     ...quota,
+    quotaWindowStartedAt: quota.quotaWindowHours == null ? null : createdAt,
     isActive: true,
-    createdAt: new Date().toISOString(),
+    createdAt,
     access,
   };
   const cols = keyAccessToColumns(access);
   db.run(
-    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, accessBlock, modelBudgets, monthlyCostLimitUsd, monthlyTokenLimit, providerUsageLimits) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(modelBudgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits)]
+    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, accessBlock, modelBudgets, monthlyCostLimitUsd, monthlyTokenLimit, providerUsageLimits, quotaWindowHours, quotaWindowStartedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(modelBudgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits), quota.quotaWindowHours, apiKey.quotaWindowStartedAt]
   );
   return apiKey;
 }
@@ -159,11 +191,19 @@ export async function updateApiKey(id, data) {
     const row = db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]);
     if (!row) return;
     const merged = { ...rowToKey(row), ...data };
+    if (merged.monthlyCostLimitUsd == null && merged.monthlyTokenLimit == null && !Object.hasOwn(data, "quotaWindowHours")) {
+      merged.quotaWindowHours = null;
+    }
     const quota = readKeyQuota(merged);
+    let quotaWindowStartedAt = null;
+    if (quota.quotaWindowHours != null) {
+      quotaWindowStartedAt = quota.quotaWindowHours === row.quotaWindowHours
+        ? row.quotaWindowStartedAt : new Date().toISOString();
+    }
     const cols = keyAccessToColumns(merged.access);
     db.run(
-      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ?, accessBlock = ?, modelBudgets = ?, monthlyCostLimitUsd = ?, monthlyTokenLimit = ?, providerUsageLimits = ? WHERE id = ?`,
-      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(merged.modelBudgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits), id]
+      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ?, accessBlock = ?, modelBudgets = ?, monthlyCostLimitUsd = ?, monthlyTokenLimit = ?, providerUsageLimits = ?, quotaWindowHours = ?, quotaWindowStartedAt = ? WHERE id = ?`,
+      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, cols.accessRestricted, cols.accessAllow, cols.accessBlock, JSON.stringify(merged.modelBudgets), quota.monthlyCostLimitUsd, quota.monthlyTokenLimit, JSON.stringify(quota.providerUsageLimits), quota.quotaWindowHours, quotaWindowStartedAt, id]
     );
     result = keyWithUsage(db, db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]), true);
   });

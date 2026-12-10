@@ -20,6 +20,18 @@ import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
 import KeyBudgetModal from "./components/KeyBudgetModal";
 import { PROVIDER_USAGE_LABELS } from "@/shared/utils/keyQuota";
+import { getQuotaWindowInterval } from "@/shared/utils/quotaWindow";
+
+function describeCustomQuota(key) {
+  const { amount, unit } = getQuotaWindowInterval(key.quotaWindowHours);
+  const label = amount === 1 ? unit.value.slice(0, -1) : unit.value;
+  const { spentUsd, usedTokens, resetsAt } = key.quotaWindowUsage;
+  const used = key.monthlyTokenLimit != null
+    ? `${usedTokens.toLocaleString()} of ${key.monthlyTokenLimit.toLocaleString()} tokens used`
+    : `$${Number(spentUsd.toPrecision(6))} of $${key.monthlyCostLimitUsd} used`;
+  const reset = new Date(resetsAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+  return `${used} · Every ${amount} ${label} · Resets ${reset} UTC`;
+}
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -1031,6 +1043,7 @@ export default function APIPageClient({ machineId }) {
                         {" · "}Resets {key.monthlyTokenUsage.resetsAt.slice(0, 10)} UTC
                       </span>
                     )}
+                    {key.quotaWindowUsage && <span>{describeCustomQuota(key)}</span>}
                     {Object.entries(key.providerUsageLimits || {}).map(([provider, percent]) => (
                       <span key={provider}>{PROVIDER_USAGE_LABELS[provider] || provider} · {percent}% threshold</span>
                     ))}
