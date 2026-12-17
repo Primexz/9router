@@ -28,14 +28,36 @@ describe("Codex GPT-6.2 routing", () => {
       .toBe(lite ? "true" : undefined);
   });
 
+});
+
+describe("OpenAI token pricing", () => {
   it.each([
+    ["gpt-5.6-sol", 5, 30, 0.5, 10, 45, 1],
+    ["gpt-6.1-terra", 1, 5, 0.05, 2, 7.5, 0.1],
+    ["gpt-6.1-sol", 2, 10, 0.1, 4, 15, 0.2],
     ["gpt-6.2-sol", 2, 10, 0.1, 4, 15, 0.2],
     ["gpt-6.2-astra", 8, 40, 0.4, 16, 60, 0.8],
+    ["gpt-6.3-astra", 8, 40, 0.4, 16, 60, 0.8],
   ])("prices %s at its short and long context rates", (id, input, output, cached, longInput, longOutput, longCached) => {
     expect(getPricingForModel("codex", id)).toMatchObject({
-      input, output, cached,
-      long_context: { threshold: 272000, input: longInput, output: longOutput, cached: longCached },
+      input, output, cached, reasoning: output, cache_creation: input * 1.25,
+      long_context: {
+        threshold: 272000, input: longInput, output: longOutput, cached: longCached,
+        reasoning: longOutput, cache_creation: longInput * 1.25,
+      },
     });
+  });
+
+  it("uses the published o3 rates", () => {
+    expect(getPricingForModel("openai", "o3")).toMatchObject({ input: 2, cached: 0.5, output: 8, reasoning: 8 });
+  });
+
+  it.each([
+    ["text-embedding-3-small", 0.02],
+    ["text-embedding-3-large", 0.13],
+    ["text-embedding-ada-002", 0.10],
+  ])("prices %s by input tokens", (id, input) => {
+    expect(getPricingForModel("openai", id)).toMatchObject({ input, output: 0 });
   });
 });
 
