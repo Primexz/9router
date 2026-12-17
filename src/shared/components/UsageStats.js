@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { FREE_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 
@@ -212,15 +212,14 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   const sortOrder = searchParams.get("sortOrder") || "asc";
 
   const [stats, setStats] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [fetching, setFetching] = useState(false);
+  const [settledPeriod, setSettledPeriod] = useState(null);
   const [tableView, setTableView] = useState("model");
   const [viewMode, setViewMode] = useState("costs");
   const [providers, setProviders] = useState([]);
   const [periodLocal, setPeriodLocal] = useState("today");
-  const isInitialLoad = useRef(true);
-  const hasLoadedStats = useRef(false);
   const period = periodProp ?? periodLocal;
+  const loading = !stats && settledPeriod !== period;
+  const fetching = !!stats && settledPeriod !== period;
   const setPeriod = setPeriodProp ?? setPeriodLocal;
 
   // Fetch connected providers once, deduplicate by provider type
@@ -256,53 +255,49 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       .catch(() => {});
   }, []);
 
-  // Fetch filtered stats via REST when period changes
+  // The stream starts with a complete snapshot. Only fetch it separately
+  // if streaming fails or a proxy buffers the initial event.
   useEffect(() => {
-    // First load: show full spinner; subsequent: show subtle fetching indicator
-    if (isInitialLoad.current) {
-      isInitialLoad.current = false;
-      setLoading(true);
-    } else {
-      setFetching(true);
-    }
+    const controller = new AbortController();
+    let fallbackStarted = false;
+    let received = false;
 
-    fetch(`/api/usage/stats?period=${period}`)
-      .then((r) => r.ok ? r.json() : null)
-      .then((data) => {
-        if (data) {
-          hasLoadedStats.current = true;
-          setStats((prev) => ({ ...prev, ...data }));
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        setLoading(false);
-        setFetching(false);
-      });
-  }, [period]);
-
-  // SSE connection - real-time updates for all stats including totals
-  useEffect(() => {
-    const es = new EventSource(`/api/usage/stream?period=${period}`);
-
-    es.onmessage = (e) => {
+    const fallback = async () => {
+      if (received || fallbackStarted || controller.signal.aborted) return;
+      fallbackStarted = true;
       try {
-        const data = JSON.parse(e.data);
-        setStats((prev) => {
-          if (!prev) return data;
-          return { ...prev, ...data };
-        });
-        if (hasLoadedStats.current) setLoading(false);
-      } catch (err) {
-        console.error("[SSE CLIENT] parse error:", err);
+        const response = await fetch(`/api/usage/stats?period=${period}`, { signal: controller.signal });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!received && !controller.signal.aborted) setStats(data);
+      } catch {
+        // The stream can still reconnect.
+      } finally {
+        if (!controller.signal.aborted) setSettledPeriod(period);
       }
     };
 
-    es.onerror = () => setLoading(false);
+    const timer = setTimeout(fallback, 2000);
+    const es = new EventSource(`/api/usage/stream?period=${period}`);
+    es.onmessage = (event) => {
+      if (controller.signal.aborted) return;
+      try {
+        const data = JSON.parse(event.data);
+        received = true;
+        clearTimeout(timer);
+        setStats(data);
+        setSettledPeriod(period);
+      } catch {
+        fallback();
+      }
+    };
+    es.onerror = fallback;
 
     const reload = () => window.location.reload();
     window.addEventListener("timezonechange", reload);
     return () => {
+      clearTimeout(timer);
+      controller.abort();
       es.close();
       window.removeEventListener("timezonechange", reload);
     };
@@ -484,7 +479,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       )}
 
       {/* Token / Cost chart - sync period */}
-      {loading ? spinner : <UsageChart period={period} />}
+      <UsageChart period={period} />
 
       <TokenActivity />
       {/* Provider and model breakdown charts */}

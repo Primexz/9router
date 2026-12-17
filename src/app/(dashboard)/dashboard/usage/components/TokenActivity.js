@@ -11,11 +11,12 @@ const LEVELS = [
   "bg-emerald-600 border-emerald-700 dark:bg-emerald-600 dark:border-emerald-500",
   "bg-emerald-800 border-emerald-900 dark:bg-emerald-400 dark:border-emerald-300",
 ];
-const formatTokens = (tokens) => new Intl.NumberFormat("en-US").format(tokens);
+const formatTokens = new Intl.NumberFormat("en-US").format;
 const parseDate = (date) => new Date(`${date}T12:00:00Z`);
-const formatDate = (date) => parseDate(date).toLocaleDateString("en-US", {
+const dateFormatter = new Intl.DateTimeFormat("en-US", {
   month: "long", day: "numeric", year: "numeric", timeZone: "UTC",
 });
+const formatDate = (date) => dateFormatter.format(parseDate(date));
 
 export default function TokenActivity() {
   const [data, setData] = useState(null);

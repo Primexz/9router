@@ -5,7 +5,7 @@ vi.mock("@/lib/db/driver.js", () => ({
   getAdapter: async () => ({ all }),
 }));
 
-import { getChartData } from "@/lib/db/repos/usageRepo.js";
+import { getChartData, getTokenActivity } from "@/lib/db/repos/usageRepo.js";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -14,6 +14,27 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.useRealTimers());
+
+describe("token activity", () => {
+  it("uses the current zone across consecutive loads and daylight saving changes", async () => {
+    all.mockReturnValue([
+      { timestamp: "2026-03-28T22:30:00Z", promptTokens: 10 },
+      { timestamp: "2026-03-29T22:30:00Z", completionTokens: 20 },
+    ]);
+    const berlin = await getTokenActivity("Europe/Berlin");
+    const utc = await getTokenActivity("UTC");
+    expect(berlin.days).toHaveLength(365);
+    expect(berlin.totalTokens).toBe(30);
+    expect(berlin.days.filter(day => day.tokens)).toEqual([
+      { date: "2026-03-28", tokens: 10 },
+      { date: "2026-03-30", tokens: 20 },
+    ]);
+    expect(utc.days.filter(day => day.tokens)).toEqual([
+      { date: "2026-03-28", tokens: 10 },
+      { date: "2026-03-29", tokens: 20 },
+    ]);
+  });
+});
 
 describe("usage chart request counts with selected time zones", () => {
   it.each(["today", "24h", "7d", "30d", "60d", "all"])("counts requests in %s buckets", async (period) => {

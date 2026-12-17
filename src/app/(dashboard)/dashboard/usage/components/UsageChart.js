@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
 import {
   AreaChart,
@@ -34,26 +34,30 @@ export default function UsageChart({ period = "7d" }) {
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState("tokens");
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch(`/api/usage/chart?period=${period}`);
-      if (res.ok) {
-        const json = await res.json();
-        setData(json);
-      }
-    } catch (e) {
-      console.error("Failed to fetch chart data:", e);
-    } finally {
-      setLoading(false);
-    }
-  }, [period]);
-
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function fetchData() {
+      setLoading(true);
+      try {
+        const res = await fetch(`/api/usage/chart?period=${period}`, { signal });
+        if (res.ok) {
+          const json = await res.json();
+          if (!signal.aborted) setData(json);
+        }
+      } catch (e) {
+        if (!signal.aborted) console.error("Failed to fetch chart data:", e);
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    }
     fetchData();
     window.addEventListener("timezonechange", fetchData);
-    return () => window.removeEventListener("timezonechange", fetchData);
-  }, [fetchData]);
+    return () => {
+      controller.abort();
+      window.removeEventListener("timezonechange", fetchData);
+    };
+  }, [period]);
 
   const cfg = VIEW_CONFIG[viewMode];
   const hasData = data.some((d) => (d[cfg.dataKey] || 0) > 0);

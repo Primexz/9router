@@ -709,6 +709,7 @@ export async function getChartData(period = "7d", requestedTimeZone = "UTC") {
     const bucketMs = 3600000;
     const startTime = startOfDayInTimeZone(new Date(), timeZone).getTime();
     const endTime = startOfDayInTimeZone(new Date(startTime + 36 * bucketMs), timeZone).getTime();
+    const hourFormatter = new Intl.DateTimeFormat("en-US", { timeZone, hour: "2-digit", hourCycle: "h23" });
     const labelFn = (ts) => formatInTimeZone(ts, timeZone, { hour: "2-digit", minute: "2-digit", hour12: false });
     const buckets = Array.from({ length: bucketCount }, (_, i) => ({ label: labelFn(startTime + i * bucketMs), tokens: 0, cost: 0, requests: 0 }));
 
@@ -719,7 +720,7 @@ export async function getChartData(period = "7d", requestedTimeZone = "UTC") {
     for (const r of rows) {
       const t = new Date(r.timestamp).getTime();
       if (t < startTime || t >= endTime) continue;
-      const idx = Number(new Intl.DateTimeFormat("en-US", { timeZone, hour: "2-digit", hourCycle: "h23" }).format(new Date(t)));
+      const idx = Number(hourFormatter.format(t));
       if (idx >= 0 && idx < bucketCount) {
         buckets[idx].tokens += (r.promptTokens || 0) + (r.completionTokens || 0);
         buckets[idx].cost += r.cost || 0;
