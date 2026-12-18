@@ -1,3 +1,4 @@
+import { getKeyAccessContext, filterModelsListForKey } from "@/sse/services/keyAccess.js";
 import { PROVIDER_MODELS } from "open-sse/config/providerModels.js";
 import { AI_PROVIDERS, ALIAS_TO_ID } from "@/shared/constants/providers";
 import { getModelKind } from "@/shared/constants/models";
@@ -94,7 +95,7 @@ export async function GET(request) {
     );
   }
   const info = lookup(id, kind);
-  if (!info) {
+  if (!info || !(await filterModelsListForKey(await getKeyAccessContext(request), [info])).length) {
     return Response.json(
       { error: { message: `Model not found: ${id}`, type: "not_found" } },
       { status: 404, headers: { "Access-Control-Allow-Origin": "*" } },

@@ -1,3 +1,6 @@
+import { hasModelBudget } from "@/sse/services/modelBudgets.js";
+import { unmeteredOperation } from "@/sse/services/monthlyQuota.js";
+import { extractClientApiKey } from "@/shared/utils/extractClientApiKey.js";
 import { handleChat } from "@/sse/handlers/chat.js";
 import {
   clearAccountError,
@@ -124,17 +127,6 @@ export async function POST(request, { params }) {
   }
 }
 
-function extractGeminiClientApiKey(request) {
-  const authHeader = request.headers.get("Authorization");
-  if (authHeader?.startsWith("Bearer ")) return authHeader.slice(7);
-
-  const googleApiKey = request.headers.get("x-goog-api-key");
-  if (googleApiKey) return googleApiKey;
-
-  const url = new URL(request.url);
-  return url.searchParams.get("key");
-}
-
 function normalizeGeminiNativeModel(model) {
   return String(model || "")
     .replace(/^models\//, "")
@@ -182,7 +174,7 @@ async function validateGeminiNativeClientKey(request) {
   const settings = await getSettings();
   if (!settings.requireApiKey) return null;
 
-  const apiKey = extractGeminiClientApiKey(request);
+  const apiKey = extractClientApiKey(request);
   if (!apiKey) {
     return Response.json({ error: { message: "Missing API key" } }, { status: 401 });
   }
@@ -247,8 +239,11 @@ async function forwardGeminiNativeRequest(request, body, model, action) {
 
   // Per-key access control: this path calls Gemini directly (not via handleChat),
   // so restricted keys are checked here, before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), model, "gemini", modelId);
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, model, "gemini", modelId);
   if (keyAccessDenied) return keyAccessDenied;
+  if (keyAccess?.monthlyTokenLimit != null) return unmeteredOperation("Gemini-native speech", keyAccess);
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, "gemini", modelId))) return unmeteredOperation("Gemini-native speech");
   const excludeConnectionIds = new Set();
   const bodyText = JSON.stringify(body);
   let lastError = null;

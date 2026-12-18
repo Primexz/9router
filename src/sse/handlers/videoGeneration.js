@@ -1,3 +1,5 @@
+import { hasModelBudget } from "../services/modelBudgets.js";
+import { unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -122,10 +124,14 @@ export async function handleVideoCreate(request, action) {
 
   // Per-key access control: the routed provider/model must be listed. A body
   // we cannot read a model from (multipart) is denied for restricted keys.
+  const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccessResolved(
-    await getKeyAccessContext(request), bodyInfo.parsed?.model ? String(bodyInfo.parsed.model) : "", provider, model
+    keyAccess, bodyInfo.parsed?.model ? String(bodyInfo.parsed.model) : "", provider, model
   );
   if (keyAccessDenied) return keyAccessDenied;
+  if (!model && keyAccess?.modelBudgets) return unmeteredOperation("Video generation with unspecified model");
+  if (keyAccess?.monthlyTokenLimit != null) return unmeteredOperation("Video generation", keyAccess);
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model))) return unmeteredOperation("Video generation");
 
   // Strip the provider prefix (e.g. "xai/grok-imagine-video") before forwarding;
   // otherwise forward the original bytes untouched.
@@ -158,7 +164,8 @@ export async function handleVideoCreate(request, action) {
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {

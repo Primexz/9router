@@ -1,3 +1,5 @@
+import { hasModelBudget } from "../services/modelBudgets.js";
+import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -7,7 +9,7 @@ import {
 } from "../services/auth.js";
 import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
-import { getKeyAccessContext, enforceKeyAccess } from "../services/keyAccess.js";
+import { dispatchWithinModelBudget, filterComboMembers, getKeyAccessContext, enforceKeyAccess, keyAccessDeniedResponse, permitsResolvedModel } from "../services/keyAccess.js";
 import { handleImageGenerationCore } from "open-sse/handlers/imageGenerationCore.js";
 import { getImageAdapter } from "open-sse/handlers/imageProviders/index.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
@@ -29,7 +31,7 @@ function recordImageRequestUsage({ provider, model, connectionId, apiKey, endpoi
     return;
   }
 
-  saveRequestUsage({
+  return saveRequestUsage({
     provider,
     model,
     connectionId: connectionId || undefined,
@@ -70,11 +72,17 @@ export async function handleImageGeneration(request) {
   if (!body.prompt) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: prompt");
 
   // Per-key access control: requested target, before combo expansion.
-  const keyAccessDenied = await enforceKeyAccess(await getKeyAccessContext(request), modelStr);
+  const keyAccess = await getKeyAccessContext(request);
+  const comboModels = await filterComboMembers(keyAccess, modelStr, await getComboModels(modelStr));
+  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr, comboModels);
   if (keyAccessDenied) return keyAccessDenied;
+  return runWithKeyQuota(keyAccess, () => dispatchWithinModelBudget(keyAccess, modelStr, comboModels,
+    (comboModels) => dispatchImage({ keyAccess, body, modelStr, comboModels, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }), { service: "image" }), { drainOnCancel: true });
+}
 
+async function dispatchImage({ keyAccess, body, modelStr, comboModels, settings, wantsStream, binaryOutput, preferredConnectionId, apiKey, url }) {
+  const options = { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, keyAccess };
   // Combo expansion: model may be a combo name → run fallback/round-robin across models
-  const comboModels = await getComboModels(modelStr);
   if (comboModels) {
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback";
@@ -83,7 +91,7 @@ export async function handleImageGeneration(request) {
     return handleComboChat({
       body,
       models: comboModels,
-      handleSingleModel: (b, m) => handleSingleModelImage(b, m, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname }),
+      handleSingleModel: (b, m) => handleSingleModelImage(b, m, options),
       log,
       comboName: modelStr,
       comboStrategy,
@@ -91,14 +99,17 @@ export async function handleImageGeneration(request) {
     });
   }
 
-  return handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname });
+  return handleSingleModelImage(body, modelStr, options);
 }
 
-async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint } = {}) {
+async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, keyAccess } = {}) {
   const modelInfo = await getModelInfo(modelStr);
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  if (keyAccess?.policy?.block && !await permitsResolvedModel(keyAccess, provider, model)) {
+    return keyAccessDeniedResponse(keyAccess, modelStr);
+  }
 
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {
@@ -112,13 +123,16 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "Image generation failed");
   }
 
+  if ((keyAccess?.monthlyCostLimitUsd != null || hasModelBudget(keyAccess, provider, model)) && !getImageAdapter(provider)?.reportsUsage) return unmeteredOperation("Image generation");
+
   // Credentialed providers — fallback loop
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, keyAccess, service: "image" });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -132,7 +146,9 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
     }
 
-    const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+    // Quota admission already refreshed the credentials it used for the usage probe.
+    const refreshedCredentials = keyAccess?.providerUsageLimits?.[provider] != null
+      ? credentials : await checkAndRefreshToken(provider, credentials);
 
     // Skip accounts the adapter knows cannot generate images (e.g. ChatGPT Free on codex)
     // without locking them: they stay usable for chat.
@@ -160,7 +176,7 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
         });
       },
       onUsage: (usage) => {
-        recordImageRequestUsage({
+        return recordImageRequestUsage({
           provider,
           model,
           connectionId: credentials.connectionId,

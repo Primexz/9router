@@ -18,12 +18,24 @@ import EndpointRow from "./components/EndpointRow";
 import StatusAlert from "./components/StatusAlert";
 import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
-import KeyAccessControls from "./components/KeyAccessControls";
+import KeyBudgetModal from "./components/KeyBudgetModal";
+import { PROVIDER_USAGE_LABELS } from "@/shared/utils/keyQuota";
+import { getQuotaWindowInterval } from "@/shared/utils/quotaWindow";
+
+function describeCustomQuota(key) {
+  const { amount, unit } = getQuotaWindowInterval(key.quotaWindowHours);
+  const label = amount === 1 ? unit.value.slice(0, -1) : unit.value;
+  const { spentUsd, usedTokens, resetsAt } = key.quotaWindowUsage;
+  const used = key.monthlyTokenLimit != null
+    ? `${usedTokens.toLocaleString()} of ${key.monthlyTokenLimit.toLocaleString()} tokens used`
+    : `$${Number(spentUsd.toPrecision(6))} of $${key.monthlyCostLimitUsd} used`;
+  const reset = new Date(resetsAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+  return `${used} · Every ${amount} ${label} · Resets ${reset} UTC`;
+}
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [newKeyName, setNewKeyName] = useState("");
+  const [keyEditor, setKeyEditor] = useState(null);
   const [createdKey, setCreatedKey] = useState(null);
   const [confirmState, setConfirmState] = useState(null);
 
@@ -615,28 +627,6 @@ export default function APIPageClient({ machineId }) {
     }
   };
 
-  const handleCreateKey = async () => {
-    if (!newKeyName.trim()) return;
-
-    try {
-      const res = await fetch("/api/keys", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newKeyName }),
-      });
-      const data = await res.json();
-
-      if (res.ok) {
-        setCreatedKey(data.key);
-        await fetchData();
-        setNewKeyName("");
-        setShowAddModal(false);
-      }
-    } catch (error) {
-      console.log("Error creating key:", error);
-    }
-  };
-
   const handleDeleteKey = async (id) => {
     setConfirmState({
       title: "Delete API Key",
@@ -672,25 +662,6 @@ export default function APIPageClient({ machineId }) {
       }
     } catch (error) {
       console.log("Error toggling key:", error);
-    }
-  };
-
-  // Save a key's access (restricted flag + allow list).
-  const handleUpdateKeyAccess = async (id, access) => {
-    try {
-      const res = await fetch(`/api/keys/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ access }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.key) {
-        setKeys(prev => prev.map(k => k.id === id ? { ...k, access: data.key.access } : k));
-      } else {
-        console.log("Error updating key access:", data.error || res.status);
-      }
-    } catch (error) {
-      console.log("Error updating key access:", error);
     }
   };
 
@@ -982,7 +953,7 @@ export default function APIPageClient({ machineId }) {
             <span className="material-symbols-outlined text-primary">vpn_key</span>
             API Keys
           </h2>
-          <Button icon="add" onClick={() => setShowAddModal(true)}>
+          <Button icon="add" onClick={() => setKeyEditor({})}>
             Create Key
           </Button>
         </div>
@@ -1013,7 +984,7 @@ export default function APIPageClient({ machineId }) {
             </div>
             <p className="text-text-main font-medium mb-1">No API keys yet</p>
             <p className="text-sm text-text-muted mb-4">Create your first API key to get started</p>
-            <Button icon="add" onClick={() => setShowAddModal(true)}>
+            <Button icon="add" onClick={() => setKeyEditor({})}>
               Create Key
             </Button>
           </div>
@@ -1056,18 +1027,34 @@ export default function APIPageClient({ machineId }) {
                   {key.isActive === false && (
                     <p className="text-xs text-orange-500 mt-1">Paused</p>
                   )}
-                  <KeyAccessControls
-                    apiKey={key}
-                    onChange={(access) => handleUpdateKeyAccess(key.id, access)}
-                    onRequestRestrict={() => setConfirmState({
-                      title: "Restrict API Key",
-                      message: `Restrict API key "${key.name}"?\n\nIt will only be able to call the combos and models you add. Until you add one, it can call nothing.`,
-                      onConfirm: async () => {
-                        setConfirmState(null);
-                        handleUpdateKeyAccess(key.id, { restricted: true, allow: key.access?.allow || [] });
-                      }
-                    })}
-                  />
+                  <div className="flex items-center flex-wrap gap-2 mt-1 text-xs text-text-muted">
+                    {key.monthlyCostLimitUsd == null && key.monthlyTokenLimit == null && !key.providerUsageLimits && (
+                      <span>No key-wide limit</span>
+                    )}
+                    {key.monthlyUsage && (
+                      <span>
+                        ${Number(key.monthlyUsage.spentUsd.toPrecision(6))} of ${key.monthlyCostLimitUsd} used
+                        {" · "}Resets {key.monthlyUsage.resetsAt.slice(0, 10)} UTC
+                      </span>
+                    )}
+                    {key.monthlyTokenUsage && (
+                      <span>
+                        {key.monthlyTokenUsage.usedTokens.toLocaleString()} of {key.monthlyTokenLimit.toLocaleString()} tokens used
+                        {" · "}Resets {key.monthlyTokenUsage.resetsAt.slice(0, 10)} UTC
+                      </span>
+                    )}
+                    {key.quotaWindowUsage && <span>{describeCustomQuota(key)}</span>}
+                    {Object.entries(key.providerUsageLimits || {}).map(([provider, percent]) => (
+                      <span key={provider}>{PROVIDER_USAGE_LABELS[provider] || provider} · {percent}% threshold</span>
+                    ))}
+                    {Object.keys(key.modelBudgets || {}).length > 0 && (
+                      <span>Model budgets ({Object.keys(key.modelBudgets).length})</span>
+                    )}
+                    {key.access?.restricted && (
+                      <span>{key.access.block ? `Blocklist (${key.access.block.length})` : `Allowlist (${key.access.allow.length})`}</span>
+                    )}
+                    <Button size="xs" variant="ghost" onClick={() => setKeyEditor(key)}>Edit limits</Button>
+                  </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0 pt-0.5">
                   <Toggle
@@ -1102,39 +1089,21 @@ export default function APIPageClient({ machineId }) {
         )}
       </Card>
 
-      {/* Add Key Modal */}
-      <Modal
-        isOpen={showAddModal}
-        title="Create API Key"
-        onClose={() => {
-          setShowAddModal(false);
-          setNewKeyName("");
-        }}
-      >
-        <div className="flex flex-col gap-4">
-          <Input
-            label="Key Name"
-            value={newKeyName}
-            onChange={(e) => setNewKeyName(e.target.value)}
-            placeholder="Production Key"
-          />
-          <div className="flex gap-2">
-            <Button onClick={handleCreateKey} fullWidth disabled={!newKeyName.trim()}>
-              Create
-            </Button>
-            <Button
-              onClick={() => {
-                setShowAddModal(false);
-                setNewKeyName("");
-              }}
-              variant="ghost"
-              fullWidth
-            >
-              Cancel
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      {keyEditor && (
+        <KeyBudgetModal
+          apiKey={keyEditor}
+          onClose={() => setKeyEditor(null)}
+          onSaved={async (data) => {
+            if (keyEditor.id) {
+              setKeys(prev => prev.map(k => k.id === keyEditor.id ? data.key : k));
+            } else {
+              setCreatedKey(data.key);
+              await fetchData();
+            }
+            setKeyEditor(null);
+          }}
+        />
+      )}
 
       {/* Created Key Modal */}
       <Modal

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 
 import { handleFusionChat } from "../../open-sse/services/combo.js";
+import { PROVIDER_QUOTA_HEADER } from "../../open-sse/utils/error.js";
 
 const log = { info: () => {}, warn: () => {}, debug: () => {} };
 
@@ -82,6 +83,30 @@ describe("fusion combo", () => {
     });
     // Last call is the judge; defaults to panel[0].
     expect(seen.at(-1)).toBe("p/first");
+  });
+
+  it.each([429, 503])("uses a successful panel model for synthesis when quota blocks the judge with %s", async status => {
+    const quotaError = new Response(null, { status, headers: { [PROVIDER_QUOTA_HEADER]: "1" } });
+    const answer = okResponse("synthesized");
+    const handleSingleModel = vi.fn(async (_body, model, isPanel) => {
+      if (isPanel) return okResponse(`answer from ${model}`);
+      if (model === "p/judge" || model === "p/first") return quotaError;
+      return answer;
+    });
+    const tools = [{ name: "tool" }];
+    const result = await handleFusionChat({
+      body: { messages: [{ role: "user", content: "Q" }], stream: true, tools },
+      models: ["p/first", "p/second"],
+      judgeModel: "p/judge",
+      handleSingleModel,
+      log,
+    });
+    expect(result).toBe(answer);
+    const [judge, first, second] = handleSingleModel.mock.calls.slice(2);
+    expect([judge[1], first[1], second[1]]).toEqual(["p/judge", "p/first", "p/second"]);
+    expect(second[0]).toBe(judge[0]);
+    expect(second[0]).toMatchObject({ stream: true, tools });
+    expect(second[0].messages.at(-1).content).toContain("answer from p/first");
   });
 
   it("proceeds on quorum without waiting for a straggler (grace window)", async () => {

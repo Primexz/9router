@@ -1,3 +1,4 @@
+import { runWithKeyQuota } from "@/sse/services/monthlyQuota.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -95,9 +96,13 @@ export async function handleSystemone(request) {
   }
 
   // Per-key access control: checked before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), modelStr, provider, model);
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
+  return runWithKeyQuota(keyAccess, () => dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url, keyAccess }), { resolvedModel: { provider, model } });
+}
 
+async function dispatchSystemone({ body, modelStr, provider, model, customUpstreamModelId, apiKey, url, keyAccess }) {
   if (modelStr !== `${provider}/${model}`) {
     log.info("ROUTING", `${modelStr} → ${provider}/${model}`);
   } else {
@@ -110,7 +115,8 @@ export async function handleSystemone(request) {
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -144,7 +150,7 @@ export async function handleSystemone(request) {
 
     if (result.success) {
       if (result.usage) {
-        saveRequestUsage({
+        await saveRequestUsage({
           provider,
           model,
           connectionId: credentials.connectionId,

@@ -230,6 +230,7 @@ function balanceQuota(body) {
   return {
     used: 0,
     total: Math.round(dollars * 100) / 100,
+    isCreditBalance: true,
     remainingPercentage: 100,
     resetAt: null,
     unlimited: false,

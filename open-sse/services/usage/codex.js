@@ -3,6 +3,7 @@
  */
 
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { resolveCodexAccountId } from "../../shared/codexAccount.js";
 import { CODEX_QUOTA_WINDOW_TYPES } from "../../config/codexQuotaConstants.js";
 import { U, parseResetTime, toFiniteNumber } from "./shared.js";
 
@@ -29,10 +30,6 @@ function errorMessage(value, fallback) {
   return JSON.stringify(value);
 }
 
-function getCodexAccountId(providerSpecificData) {
-  return providerSpecificData?.workspaceId || providerSpecificData?.accountId || providerSpecificData?.chatgptAccountId || null;
-}
-
 function getCodexRateLimitBody(snapshot) {
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
   return snapshot.rate_limit && typeof snapshot.rate_limit === "object"
@@ -41,13 +38,17 @@ function getCodexRateLimitBody(snapshot) {
 }
 
 function formatCodexWindow(window) {
-  const used = Math.max(0, Math.min(100, toFiniteNumber(window?.used_percent ?? window?.percent_used, 0)));
+  const raw = window?.used_percent ?? window?.percent_used;
+  const percent = typeof raw === "number" || (typeof raw === "string" && raw.trim()) ? Number(raw) : NaN;
+  const usageKnown = Number.isFinite(percent) && percent >= 0;
+  const used = usageKnown ? Math.min(100, percent) : 0;
   return {
     used,
     total: 100,
     remaining: Math.max(0, 100 - used),
     resetAt: parseResetTime(window?.reset_at ?? window?.resets_at ?? window?.resetAt ?? null),
     unlimited: false,
+    ...(!usageKnown && { usageKnown: false }),
   };
 }
 
@@ -104,13 +105,17 @@ function getCodexSparkRateLimit(data) {
   }) || null;
 }
 
-export async function getCodexUsage(accessToken, proxyOptions = null) {
+export async function getCodexUsage(accessToken, proxyOptions = null, {
+  providerSpecificData, accountId = resolveCodexAccountId(providerSpecificData), signal,
+} = {}) {
   try {
     const response = await proxyAwareFetch(CODEX_CONFIG.usageUrl, {
       method: "GET",
+      signal,
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "Accept": "application/json",
+        ...(accountId && { "ChatGPT-Account-ID": accountId }),
       },
     }, proxyOptions);
 
@@ -147,7 +152,7 @@ export async function getCodexRateLimitResetCredits(accessToken, proxyOptions = 
     throw new Error("No Codex access token available. Please re-authorize the connection.");
   }
 
-  const accountId = getCodexAccountId(providerSpecificData);
+  const accountId = resolveCodexAccountId(providerSpecificData);
   const headers = {
     "Authorization": `Bearer ${accessToken}`,
     "Accept": "application/json",

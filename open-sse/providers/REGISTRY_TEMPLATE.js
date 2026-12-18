@@ -92,7 +92,7 @@ export default {
   ],
 
   // ── optional flags ───────────────────────────────────────────────────────
-  // features: { usage: true },
+  // features: { usage: true }, // Set usageBalanceOnly: true if the API reports a balance without an allowance.
   // thinkingConfig: { options: ["auto", "none", "low", "high"], defaultMode: "auto" },
   // passthroughModels: true,
 };

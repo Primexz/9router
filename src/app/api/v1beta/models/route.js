@@ -1,3 +1,4 @@
+import { getKeyAccessContext, permitsTarget, permitsResolvedModel } from "@/sse/services/keyAccess.js";
 import { PROVIDER_MODELS } from "@/shared/constants/models";
 
 /**
@@ -17,8 +18,9 @@ export async function OPTIONS() {
  * GET /v1beta/models - Gemini compatible models list
  * Returns models in Gemini API format
  */
-export async function GET() {
+export async function GET(request) {
   try {
+    const ctx = await getKeyAccessContext(request);
     const models = [];
     const seen = new Set();
 
@@ -37,13 +39,21 @@ export async function GET() {
     
     for (const [provider, providerModels] of Object.entries(PROVIDER_MODELS)) {
       for (const model of providerModels) {
-        addModel({
-          name: `models/${provider}/${model.id}`,
-          displayName: model.name || model.id,
-          description: `${provider} model: ${model.name || model.id}`,
-        });
+        const id = `${provider}/${model.id}`;
+        if (!ctx?.policy || await permitsTarget(ctx, id)) {
+          addModel({
+            name: `models/${id}`,
+            displayName: model.name || model.id,
+            description: `${provider} model: ${model.name || model.id}`,
+          });
+        }
 
         if (provider === "gemini") {
+          // Native speech resolves the short ID directly to Gemini.
+          const allowed = (model.kind || model.type) === "tts"
+            ? await permitsResolvedModel(ctx, "gemini", model.id)
+            : await permitsTarget(ctx, model.id);
+          if (!allowed) continue;
           addModel({
             name: `models/${model.id}`,
             displayName: model.name || model.id,

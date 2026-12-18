@@ -4,7 +4,7 @@
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { classifyClaudeError } from "../utils/claudeCloaking.js";
-import { unavailableResponse } from "../utils/error.js";
+import { PROVIDER_QUOTA_HEADER, unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
@@ -15,6 +15,15 @@ import {
   clearStickyComboSession,
   orderModelsByChoice,
 } from "./systemoneRouter.js";
+
+function pickProviderQuotaFailure(current, candidate) {
+  if (!current) return candidate;
+  if (current.status === 503) return current;
+  if (candidate.status === 503) return candidate;
+  const retryAt = Date.parse(candidate.headers.get("Retry-After"));
+  const currentRetryAt = Date.parse(current.headers.get("Retry-After"));
+  return Number.isFinite(retryAt) && !(currentRetryAt <= retryAt) ? candidate : current;
+}
 
 // Peek a 2xx combo response for real content. Returns null for non-SSE responses (leave
 // them untouched). For SSE, returns { outcome: "content"|"empty", finishReason, response }
@@ -468,6 +477,7 @@ export async function handleComboChat({
   let earliestRetryAfter = null;
   let lastStatus = null;
   let requestScopedResult = null;
+  let providerQuotaResult = null;
 
   for (let i = 0; i < rotatedModels.length; i++) {
     const modelStr = rotatedModels[i];
@@ -555,6 +565,11 @@ export async function handleComboChat({
         clearStickyComboSession(comboName, sessionId);
       }
 
+      if (result.headers?.has?.(PROVIDER_QUOTA_HEADER)) {
+        providerQuotaResult = pickProviderQuotaFailure(providerQuotaResult, result);
+        continue;
+      }
+
       // Extract error info from response
       let errorText = result.statusText || "";
       let retryAfter = null;
@@ -633,6 +648,7 @@ export async function handleComboChat({
     }
   }
 
+  if (providerQuotaResult) return providerQuotaResult;
   // At least one member rejected the request itself. Hand back that member's own
   // response — status and body — rather than the synthesized envelope below: the
   // synthesized one reaches the client as a 200 carrying an error object, which
@@ -867,12 +883,17 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // 2. Collect successful answers.
   const answers = [];
+  let providerQuotaResult = null;
   for (let i = 0; i < settled.length; i++) {
     const res = settled[i];
     const model = panel[i];
     if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
     if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); continue; }
     if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); continue; }
+    if (res.headers?.has?.(PROVIDER_QUOTA_HEADER)) {
+      providerQuotaResult = pickProviderQuotaFailure(providerQuotaResult, res);
+      continue;
+    }
     if (!res.ok) { log.warn("FUSION", `Panel ${model} failed`, { status: res.status }); continue; }
     try {
       const json = await res.clone().json();
@@ -890,6 +911,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // 3. Degrade gracefully when the panel is too thin to fuse.
   if (answers.length === 0) {
+    if (providerQuotaResult) return providerQuotaResult;
     log.warn("FUSION", "All panel models failed");
     return new Response(
       JSON.stringify({ error: { message: "All fusion panel models failed" } }),
@@ -904,7 +926,21 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
   const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
-  return handleSingleModel(judgeBody, judge);
+  const judgeResult = await handleSingleModel(judgeBody, judge);
+  if (!judgeResult.headers?.has?.(PROVIDER_QUOTA_HEADER)) return judgeResult;
+
+  let quotaFailure = judgeResult;
+  const fallbackModels = new Set(answers.map(answer => answer.model));
+  fallbackModels.delete(judge);
+  for (const model of fallbackModels) {
+    log.info("FUSION", `Judge hit a provider usage limit, trying ${model}`);
+    const result = await handleSingleModel(judgeBody, model);
+    if (result.ok) return result;
+    if (result.headers?.has?.(PROVIDER_QUOTA_HEADER)) {
+      quotaFailure = pickProviderQuotaFailure(quotaFailure, result);
+    }
+  }
+  return quotaFailure;
 }
 
 export {

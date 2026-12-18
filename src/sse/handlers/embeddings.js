@@ -1,3 +1,5 @@
+import { runWithKeyQuota, unmeteredOperation } from "@/sse/services/monthlyQuota.js";
+import { hasTokenMeter } from "../services/modelBudgets.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -85,9 +87,16 @@ export async function handleEmbeddings(request) {
   const { provider, model } = modelInfo;
 
   // Per-key access control: checked before any credential lookup.
-  const keyAccessDenied = await enforceKeyAccessResolved(await getKeyAccessContext(request), modelStr, provider, model);
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccessResolved(keyAccess, modelStr, provider, model);
   if (keyAccessDenied) return keyAccessDenied;
+  if (keyAccess?.monthlyTokenLimit != null && !hasTokenMeter("embedding", provider)) {
+    return unmeteredOperation("Embeddings", keyAccess);
+  }
+  return runWithKeyQuota(keyAccess, () => dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url, keyAccess }), { resolvedModel: { provider, model } });
+}
 
+async function dispatchEmbeddings({ body, modelStr, provider, model, apiKey, url, keyAccess }) {
   if (modelStr !== `${provider}/${model}`) {
     log.info("ROUTING", `${modelStr} → ${provider}/${model}`);
   } else {
@@ -100,7 +109,8 @@ export async function handleEmbeddings(request) {
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { keyAccess });
+    if (credentials?.providerQuotaError) return credentials.providerQuotaError;
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -142,7 +152,7 @@ export async function handleEmbeddings(request) {
     if (result.success) {
       const usage = exactEmbeddingUsage(result.usage);
       if (usage) {
-        saveRequestUsage({
+        await saveRequestUsage({
           provider,
           model,
           connectionId: credentials.connectionId,
